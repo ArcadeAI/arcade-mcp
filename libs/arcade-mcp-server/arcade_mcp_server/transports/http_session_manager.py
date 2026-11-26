@@ -26,6 +26,7 @@ from arcade_mcp_server.transports.http_streamable import (
     HTTPStreamableTransport,
 )
 from arcade_mcp_server.types import (
+    INTERNAL_ERROR,
     INVALID_REQUEST,
     STATELESS_PROTOCOL_VERSION,
     SUPPORTED_HTTP_PROTOCOL_VERSIONS,
@@ -513,6 +514,13 @@ class HTTPSessionManager:
             with anyio.CancelScope(shield=True):
                 await http_transport.terminate()
 
+    def _max_sessions(self) -> int | None:
+        """``settings.transport.max_sessions`` of the server, if it has settings."""
+        settings = getattr(self.server, "settings", None)
+        transport = getattr(settings, "transport", None)
+        value = getattr(transport, "max_sessions", None)
+        return value if isinstance(value, int) else None
+
     async def _handle_stateful_request(
         self,
         scope: Scope,
@@ -575,9 +583,33 @@ class HTTPSessionManager:
             return
 
         if request_mcp_session_id is None:
+            # Only an initialize POST may open a session. Anything else would be
+            # rejected by the transport anyway ("Missing session ID"), but only
+            # after a session had been created and registered, and that session
+            # would never go away.
+            if request.method != "POST" or not is_initialize:
+                response = _create_transport_error_response(
+                    HTTPStatus.BAD_REQUEST, "Bad Request: Missing session ID"
+                )
+                await response(scope, receive, send)
+                return
+
             # New session case
             logger.debug("Creating new transport")
             async with self._session_creation_lock:
+                max_sessions = self._max_sessions()
+                if max_sessions is not None and len(self._server_instances) >= max_sessions:
+                    logger.warning(
+                        f"Refusing a new session: {len(self._server_instances)} sessions are open "
+                        f"(MCP_TRANSPORT_MAX_SESSIONS={max_sessions})"
+                    )
+                    response = _create_transport_error_response(
+                        HTTPStatus.SERVICE_UNAVAILABLE,
+                        "Service Unavailable: too many open sessions",
+                        INTERNAL_ERROR,
+                    )
+                    await response(scope, receive, send)
+                    return
                 new_session_id = uuid4().hex
                 http_transport = HTTPStreamableTransport(
                     mcp_session_id=new_session_id,
