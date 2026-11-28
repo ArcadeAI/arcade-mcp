@@ -1,6 +1,7 @@
 from abc import ABC, abstractmethod
 from dataclasses import dataclass
 from datetime import timedelta
+from math import isfinite
 from typing import Any, ClassVar
 
 import pytz
@@ -180,6 +181,8 @@ class NumericCritic(Critic):
         normalized_expected = float((float(expected) - min_val) / (max_val - min_val))
         normalized_actual = float((float(actual) - min_val) / (max_val - min_val))
         score = float(1 - abs(normalized_expected - normalized_actual))
+        if not isfinite(score):
+            return {"match": False, "score": 0.0}
         return {
             "match": bool(score >= self.match_threshold),
             "score": float(score * self.resolved_weight),
