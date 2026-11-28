@@ -64,10 +64,22 @@ def convert_messages_to_anthropic(messages: list[dict[str, Any]]) -> list[dict[s
                 # Anthropic supports mixed content: text blocks + tool_use blocks
                 content_blocks: list[dict[str, Any]] = []
 
-                # Include text content if present (assistant can say something before using tools)
                 text_content = msg.get("content")
-                if text_content:
+                if isinstance(text_content, str) and text_content:
                     content_blocks.append({"type": "text", "text": text_content})
+                elif isinstance(text_content, list):
+                    for part in text_content:
+                        if not isinstance(part, dict):
+                            continue
+                        if part.get("type") == "text":
+                            text = part.get("text")
+                        elif part.get("type") == "refusal":
+                            # Anthropic has no refusal content block in request history.
+                            text = part.get("refusal")
+                        else:
+                            continue
+                        if isinstance(text, str) and text:
+                            content_blocks.append({"type": "text", "text": text})
 
                 # Add tool_use blocks
                 for tool_call in msg.get("tool_calls", []):
