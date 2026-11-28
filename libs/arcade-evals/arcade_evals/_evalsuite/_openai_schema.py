@@ -54,12 +54,15 @@ def convert_to_strict_mode_schema(parameters: dict[str, Any]) -> dict[str, Any]:
     """
     result = copy.deepcopy(parameters)
     strict_schema = _apply_strict_mode_recursive(result, depth=0)
-    return {
+    converted = {
         "type": "object",
         "properties": strict_schema.get("properties", {}),
         "required": strict_schema.get("required", []),
         "additionalProperties": False,
     }
+    if "$defs" in strict_schema:
+        converted["$defs"] = strict_schema["$defs"]
+    return converted
 
 
 def _apply_strict_mode_recursive(schema: dict[str, Any], *, depth: int = 0) -> dict[str, Any]:
@@ -136,6 +139,14 @@ def _apply_strict_mode_recursive(schema: dict[str, Any], *, depth: int = 0) -> d
         items = schema.get("items")
         if isinstance(items, dict):
             schema["items"] = _apply_strict_mode_recursive(items, depth=depth + 1)
+
+    # Transform definitions in place without resolving references. Recursive
+    # references stay intact and their object definitions still become strict.
+    definitions = schema.get("$defs")
+    if isinstance(definitions, dict):
+        for definition in definitions.values():
+            if isinstance(definition, dict):
+                _apply_strict_mode_recursive(definition, depth=depth + 1)
 
     for combiner in ("anyOf", "oneOf", "allOf"):
         if combiner in schema:
