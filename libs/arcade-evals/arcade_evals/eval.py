@@ -277,10 +277,10 @@ class EvalCase:
         Returns:
             True if tool selection failure should occur, False otherwise.
         """
-        sorted_expected_tools = sorted([tc.name for tc in self.expected_tool_calls])
-        sorted_actual_tools = sorted(actual_tools)
+        sorted_expected_tools = sorted(_tool_name_key(tc.name) for tc in self.expected_tool_calls)
+        sorted_actual_tools = sorted(_tool_name_key(name) for name in actual_tools)
         return self.rubric.fail_on_tool_selection and not all(
-            compare_tool_name(expected, actual)
+            expected == actual
             for expected, actual in zip(sorted_expected_tools, sorted_actual_tools)
         )
 
@@ -1208,11 +1208,11 @@ def compare_tool_name(expected: str, actual: str) -> bool:
     Returns:
         True if the normalized tool names match, False otherwise.
     """
-    separators = "-_."
-    expected_normalized = normalize_name(expected, separators)
-    actual_normalized = normalize_name(actual, separators)
+    return _tool_name_key(expected) == _tool_name_key(actual)
 
-    return expected_normalized.lower() == actual_normalized.lower()
+
+def _tool_name_key(name: str) -> str:
+    return normalize_name(name).lower()
 
 
 def normalize_name(name: str, separators: str = "-_.") -> str:
