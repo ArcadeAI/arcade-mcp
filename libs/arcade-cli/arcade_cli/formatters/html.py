@@ -9,6 +9,7 @@ from arcade_cli.formatters.base import (
     CaptureResults,
     ComparativeCaseData,
     EvalResultFormatter,
+    calculate_pass_rate,
     compute_track_differences,
     find_best_model,
     group_comparative_by_case,
@@ -82,14 +83,9 @@ class HtmlFormatter(EvalResultFormatter):
             group_results_by_model(results)
         )
 
-        # Calculate pass rate
-        if total_cases > 0:
-            if failed_only and original_counts and original_counts[0] > 0:
-                pass_rate = (original_counts[1] / original_counts[0]) * 100
-            else:
-                pass_rate = (total_passed / total_cases) * 100
-        else:
-            pass_rate = 0
+        pass_rate = calculate_pass_rate(
+            total_cases, total_passed, original_counts if failed_only else None
+        )
 
         # Build HTML
         html_parts = [self._get_html_header()]
@@ -920,14 +916,9 @@ class HtmlFormatter(EvalResultFormatter):
                 if t not in all_tracks:
                     all_tracks.append(t)
 
-        # Calculate pass rate
-        if total_cases > 0:
-            if failed_only and original_counts and original_counts[0] > 0:
-                pass_rate = (original_counts[1] / original_counts[0]) * 100
-            else:
-                pass_rate = (total_passed / total_cases) * 100
-        else:
-            pass_rate = 0
+        pass_rate = calculate_pass_rate(
+            total_cases, total_passed, original_counts if failed_only else None
+        )
 
         # Build HTML
         html_parts = [self._get_html_header()]
@@ -1095,14 +1086,9 @@ class HtmlFormatter(EvalResultFormatter):
                 if t not in all_tracks:
                     all_tracks.append(t)
 
-        # Calculate pass rate
-        if total_cases > 0:
-            if failed_only and original_counts and original_counts[0] > 0:
-                pass_rate = (original_counts[1] / original_counts[0]) * 100
-            else:
-                pass_rate = (total_passed / total_cases) * 100
-        else:
-            pass_rate = 0
+        pass_rate = calculate_pass_rate(
+            total_cases, total_passed, original_counts if failed_only else None
+        )
 
         # Build HTML
         html_parts = [self._get_html_header()]
