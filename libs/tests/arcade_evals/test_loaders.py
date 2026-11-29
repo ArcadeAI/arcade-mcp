@@ -45,6 +45,7 @@ class TestLoadFromStdio:
 
         mock_list_result = MagicMock()
         mock_list_result.tools = [mock_tool]
+        mock_list_result.nextCursor = None
 
         mock_session = AsyncMock()
         mock_session.initialize = AsyncMock()
@@ -94,7 +95,7 @@ class TestLoadFromHttp:
         """URL without /mcp should get it appended before calling sse_client."""
         mock_session = AsyncMock()
         mock_session.initialize = AsyncMock()
-        mock_session.list_tools = AsyncMock(return_value=MagicMock(tools=[]))
+        mock_session.list_tools = AsyncMock(return_value=MagicMock(nextCursor=None, tools=[]))
 
         mock_client_session_cls = MagicMock()
         mock_client_session_cls.return_value.__aenter__ = AsyncMock(return_value=mock_session)
@@ -122,7 +123,7 @@ class TestLoadFromHttp:
         """URL with /mcp should not get duplicated."""
         mock_session = AsyncMock()
         mock_session.initialize = AsyncMock()
-        mock_session.list_tools = AsyncMock(return_value=MagicMock(tools=[]))
+        mock_session.list_tools = AsyncMock(return_value=MagicMock(nextCursor=None, tools=[]))
 
         mock_client_session_cls = MagicMock()
         mock_client_session_cls.return_value.__aenter__ = AsyncMock(return_value=mock_session)
@@ -150,7 +151,7 @@ class TestLoadFromHttp:
         """Custom headers should be passed to sse_client."""
         mock_session = AsyncMock()
         mock_session.initialize = AsyncMock()
-        mock_session.list_tools = AsyncMock(return_value=MagicMock(tools=[]))
+        mock_session.list_tools = AsyncMock(return_value=MagicMock(nextCursor=None, tools=[]))
 
         mock_client_session_cls = MagicMock()
         mock_client_session_cls.return_value.__aenter__ = AsyncMock(return_value=mock_session)
@@ -192,7 +193,7 @@ class TestLoadFromHttp:
 
         mock_session = AsyncMock()
         mock_session.initialize = AsyncMock()
-        mock_session.list_tools = AsyncMock(return_value=MagicMock(tools=[mock_tool1, mock_tool2]))
+        mock_session.list_tools = AsyncMock(return_value=MagicMock(nextCursor=None, tools=[mock_tool1, mock_tool2]))
 
         mock_client_session_cls = MagicMock()
         mock_client_session_cls.return_value.__aenter__ = AsyncMock(return_value=mock_session)
@@ -242,7 +243,7 @@ class TestLoadArcadeMcpGateway:
         """Should build correct Arcade MCP URL and pass auth headers."""
         mock_session = AsyncMock()
         mock_session.initialize = AsyncMock()
-        mock_session.list_tools = AsyncMock(return_value=MagicMock(tools=[]))
+        mock_session.list_tools = AsyncMock(return_value=MagicMock(nextCursor=None, tools=[]))
 
         mock_client_session_cls = MagicMock()
         mock_client_session_cls.return_value.__aenter__ = AsyncMock(return_value=mock_session)
@@ -282,7 +283,7 @@ class TestLoadArcadeMcpGateway:
         """Should build correct Arcade MCP URL without gateway slug."""
         mock_session = AsyncMock()
         mock_session.initialize = AsyncMock()
-        mock_session.list_tools = AsyncMock(return_value=MagicMock(tools=[]))
+        mock_session.list_tools = AsyncMock(return_value=MagicMock(nextCursor=None, tools=[]))
 
         mock_client_session_cls = MagicMock()
         mock_client_session_cls.return_value.__aenter__ = AsyncMock(return_value=mock_session)
@@ -313,7 +314,7 @@ class TestLoadArcadeMcpGateway:
         """Should use custom base URL when provided."""
         mock_session = AsyncMock()
         mock_session.initialize = AsyncMock()
-        mock_session.list_tools = AsyncMock(return_value=MagicMock(tools=[]))
+        mock_session.list_tools = AsyncMock(return_value=MagicMock(nextCursor=None, tools=[]))
 
         mock_client_session_cls = MagicMock()
         mock_client_session_cls.return_value.__aenter__ = AsyncMock(return_value=mock_session)
@@ -579,7 +580,7 @@ class TestToolsCache:
 
         mock_session = AsyncMock()
         mock_session.initialize = AsyncMock()
-        mock_session.list_tools = AsyncMock(return_value=MagicMock(tools=[mock_tool]))
+        mock_session.list_tools = AsyncMock(return_value=MagicMock(nextCursor=None, tools=[mock_tool]))
 
         mock_client_session_cls = MagicMock()
         mock_client_session_cls.return_value.__aenter__ = AsyncMock(return_value=mock_session)
@@ -619,7 +620,7 @@ class TestToolsCache:
 
         mock_session = AsyncMock()
         mock_session.initialize = AsyncMock()
-        mock_session.list_tools = AsyncMock(return_value=MagicMock(tools=[mock_tool]))
+        mock_session.list_tools = AsyncMock(return_value=MagicMock(nextCursor=None, tools=[mock_tool]))
 
         mock_client_session_cls = MagicMock()
         mock_client_session_cls.return_value.__aenter__ = AsyncMock(return_value=mock_session)
