@@ -873,7 +873,7 @@ def evals(
 
     try:
         if capture:
-            asyncio.run(
+            exit_code = asyncio.run(
                 run_capture(
                     eval_suites=eval_suites,
                     model_specs=model_specs,
@@ -887,7 +887,7 @@ def evals(
                 )
             )
         else:
-            asyncio.run(
+            exit_code = asyncio.run(
                 run_evaluations(
                     eval_suites=eval_suites,
                     model_specs=model_specs,
@@ -905,6 +905,10 @@ def evals(
             )
     except Exception as e:
         handle_cli_error("Failed to run evaluations", e, debug)
+        return
+
+    if exit_code:
+        raise typer.Exit(code=exit_code)
 
 
 @cli.command(
