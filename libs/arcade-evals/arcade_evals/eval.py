@@ -761,7 +761,7 @@ class EvalSuite(_EvalSuiteCaptureMixin, _EvalSuiteConvenienceMixin, _EvalSuiteCo
             user_message: The new user message for this extended case.
             system_message: The new system message for this extended case.
             expected_tool_calls: New or updated expected tool calls.
-            rubric: A new rubric (if different from the last case).
+            rubric: A new rubric. Defaults to the last case's rubric.
             critics: New critics (if different from the last case).
             additional_messages: New additional messages (if different from the last case).
                 to be added before the new user message.
@@ -795,7 +795,7 @@ class EvalSuite(_EvalSuiteCaptureMixin, _EvalSuiteConvenienceMixin, _EvalSuiteCo
             system_message=system_message or last_case.system_message,
             user_message=user_message,
             expected_tool_calls=expected,
-            rubric=rubric or self.rubric,
+            rubric=rubric if rubric is not None else last_case.rubric,
             critics=critics,
             additional_messages=new_additional_messages,
         )
