@@ -82,6 +82,9 @@ class BinaryCritic(Critic):
         """
         Casts the actual value to the type of the expected value.
 
+        For boolean expectations, strings accept true, false, 1, and 0, ignoring case
+        and surrounding whitespace. Non-string inputs retain their normal Python conversion.
+
         Args:
             expected (Any): The expected value whose type will be used for casting.
             actual (Any): The actual value to be cast.
@@ -104,6 +107,11 @@ class BinaryCritic(Critic):
             # No need to cast; return None
             return None
         expected_type = type(expected)
+        if expected_type is bool and isinstance(actual, str):
+            value = actual.strip().lower()
+            if value not in {"true", "false", "1", "0"}:
+                raise TypeError("Cannot cast string to bool")
+            return value in {"true", "1"}
         try:
             return expected_type(actual)
         except (ValueError, TypeError) as e:
