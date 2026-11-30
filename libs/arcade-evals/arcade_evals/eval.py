@@ -5,6 +5,7 @@ import json
 import logging
 import random
 from collections.abc import Sequence
+from copy import copy
 from dataclasses import dataclass, field
 from statistics import mean, pstdev
 from typing import TYPE_CHECKING, Any, Callable
@@ -39,7 +40,7 @@ from arcade_evals._evalsuite._types import (
     _resolve_seed_spec,
 )
 from arcade_evals.critic import NoneCritic
-from arcade_evals.weights import validate_and_normalize_critic_weights
+from arcade_evals.weights import FuzzyWeight, validate_and_normalize_critic_weights
 
 if TYPE_CHECKING:
     from arcade_core import ToolCatalog
@@ -261,11 +262,13 @@ class EvalCase:
     rubric: EvalRubric = field(default_factory=EvalRubric)
 
     def __post_init__(self) -> None:
-        if self.critics is not None:
-            validate_and_normalize_critic_weights(self.critics)
-        else:
-            # if no critics are provided, set to empty list
+        if self.critics is None:
             self.critics = []
+            return
+        if any(isinstance(critic.weight, FuzzyWeight) for critic in self.critics):
+            # Fuzzy normalization writes weights to each critic in the group.
+            self.critics = [copy(critic) for critic in self.critics]
+        validate_and_normalize_critic_weights(self.critics)
 
     def check_tool_selection_failure(self, actual_tools: list[str]) -> bool:
         """
@@ -682,20 +685,17 @@ class EvalSuite(_EvalSuiteCaptureMixin, _EvalSuiteConvenienceMixin, _EvalSuiteCo
             critics: The list of critics.
 
         Returns:
-            The updated list of critics.
+            A new list with placeholder critics for fields without explicit critics.
         """
-        if not critics:
-            critics = []
-            critic_field_names = set()
-        else:
-            critic_field_names = {critic.critic_field for critic in critics}
+        case_critics = list(critics) if critics is not None else []
+        critic_field_names = {critic.critic_field for critic in case_critics}
 
         for tc in expected_tool_calls_with_defaults:
             for field_name in tc.args:
                 if field_name not in critic_field_names:
-                    critics.append(NoneCritic(critic_field=field_name))
+                    case_critics.append(NoneCritic(critic_field=field_name))
                     critic_field_names.add(field_name)
-        return critics
+        return case_critics
 
     def _validate_critics(self, critics: list["Critic"] | None, name: str) -> None:
         """
