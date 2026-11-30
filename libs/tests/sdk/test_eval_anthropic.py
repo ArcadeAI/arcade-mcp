@@ -790,6 +790,54 @@ class TestAnthropicMessageConversion:
         assert tool_result_msg["content"][0]["type"] == "tool_result"
         assert tool_result_msg["content"][0]["tool_use_id"] == "call_123"
 
+    @pytest.mark.asyncio
+    async def test_replays_segmented_assistant_text_with_its_tool_call(
+        self, suite_with_additional_messages: EvalSuite
+    ) -> None:
+        suite_with_additional_messages.add_case(
+            name="Search follow-up",
+            user_message="Show the first result.",
+            expected_tool_calls=[],
+            additional_messages=[
+                {"role": "user", "content": "Search for cats."},
+                {
+                    "role": "assistant",
+                    "content": [
+                        {"type": "refusal", "refusal": "I cannot search private sources."},
+                        {"type": "text", "text": "Let me check the latest results."},
+                    ],
+                    "tool_calls": [
+                        {
+                            "id": "call_search",
+                            "type": "function",
+                            "function": {"name": "test_tool", "arguments": '{"q": "cats"}'},
+                        }
+                    ],
+                },
+                {"role": "tool", "content": "Ten results", "tool_call_id": "call_search"},
+            ],
+        )
+        mock_client = AsyncMock()
+        mock_client.messages.create.return_value = MagicMock(content=[])
+
+        await suite_with_additional_messages.run(mock_client, "claude-3", provider="anthropic")
+
+        messages = mock_client.messages.create.call_args.kwargs["messages"]
+        assert messages[1] == {
+            "role": "assistant",
+            "content": [
+                {"type": "text", "text": "I cannot search private sources."},
+                {"type": "text", "text": "Let me check the latest results."},
+                {
+                    "type": "tool_use",
+                    "id": "call_search",
+                    "name": "test_tool",
+                    "input": {"q": "cats"},
+                },
+            ],
+        }
+        assert messages[2]["content"][0]["tool_use_id"] == "call_search"
+
 
 class TestAnthropicToolCallExtraction:
     """Tests for extracting tool calls from Anthropic responses."""
