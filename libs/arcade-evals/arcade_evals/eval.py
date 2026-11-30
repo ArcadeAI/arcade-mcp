@@ -371,14 +371,15 @@ class EvalCase:
                     expected_value = expected.args.get(critic.critic_field)
                     actual_value = actual_args.get(critic.critic_field)
 
+                    weight = critic.resolved_weight
+                    total_weight += weight
                     try:
                         result = critic.evaluate(expected_value, actual_value)
                         total_score += result["score"]
-                        total_weight += critic.resolved_weight
                         evaluation_result.add(
                             critic.critic_field,
                             result,
-                            critic.resolved_weight,
+                            weight,
                             expected_value,
                             actual_value,
                         )
@@ -392,7 +393,7 @@ class EvalCase:
                         evaluation_result.add(
                             critic.critic_field,
                             {"match": False, "score": 0.0},
-                            critic.resolved_weight,
+                            weight,
                             expected_value,
                             actual_value,
                         )
