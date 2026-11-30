@@ -15,8 +15,11 @@ from __future__ import annotations
 import asyncio
 import logging
 import os
-from typing import Any
+from typing import TYPE_CHECKING, Any
 from urllib.parse import urlsplit, urlunsplit
+
+if TYPE_CHECKING:
+    from mcp import ClientSession
 
 logger = logging.getLogger(__name__)
 
@@ -168,6 +171,20 @@ def _tool_to_dict(tool: Any) -> dict[str, Any]:
     }
 
 
+async def _list_all_tools(session: ClientSession) -> list[dict[str, Any]]:
+    """Follow the server's cursors before returning tool definitions."""
+    result = await session.list_tools()
+    tools = [_tool_to_dict(tool) for tool in result.tools]
+    seen_cursors: set[str] = set()
+    while (cursor := result.nextCursor) is not None:
+        if cursor in seen_cursors:
+            raise RuntimeError("MCP tools/list returned a repeated page cursor")
+        seen_cursors.add(cursor)
+        result = await session.list_tools(cursor=cursor)
+        tools.extend(_tool_to_dict(tool) for tool in result.tools)
+    return tools
+
+
 def _ensure_mcp_path(url: str) -> str:
     """Ensure the URL path ends with '/mcp' (without duplicating).
 
@@ -266,8 +283,7 @@ async def load_from_stdio_async(
             ClientSession(read, write) as session,
         ):
             await session.initialize()
-            result = await session.list_tools()
-            tools = [_tool_to_dict(tool) for tool in result.tools]
+            tools = await _list_all_tools(session)
 
         # Cache the result
         _tools_cache[cache_key] = tools.copy()
@@ -332,16 +348,14 @@ async def load_mcp_remote_async(
                 ClientSession(read, write) as session,
             ):
                 await session.initialize()
-                result = await session.list_tools()
-                tools = [_tool_to_dict(tool) for tool in result.tools]
+                tools = await _list_all_tools(session)
         else:
             async with (
                 streamablehttp_client(url, headers=headers) as (read, write, _),
                 ClientSession(read, write) as session,
             ):
                 await session.initialize()
-                result = await session.list_tools()
-                tools = [_tool_to_dict(tool) for tool in result.tools]
+                tools = await _list_all_tools(session)
 
         # Cache the result
         _tools_cache[cache_key] = tools.copy()
