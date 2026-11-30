@@ -15,7 +15,6 @@ from arcade_evals._evalsuite._comparative import ComparativeCaseBuilder
 from arcade_evals._evalsuite._types import (
     _VALID_PASS_RULES,
     PASS_RULE_LAST,
-    ComparativeCase,
     EvalRubric,
 )
 
@@ -127,7 +126,8 @@ class _EvalSuiteComparativeMixin:
             multi_run_pass_rule: How to determine pass/warn for multi-run cases.
 
         Returns:
-            Dictionary mapping track names to their results.
+            Dictionary mapping track names to their results, in order of first appearance
+            in the comparative case configurations.
             Each track result contains:
                 - model: The model name
                 - suite_name: The suite name
@@ -154,12 +154,10 @@ class _EvalSuiteComparativeMixin:
             )
 
         # Build and validate all cases upfront
-        comparative_cases: list[ComparativeCase] = []
-        all_required_tracks: set[str] = set()
-        for builder in self._comparative_case_builders:
-            comp_case = builder.build()  # Validates that tracks are configured
-            comparative_cases.append(comp_case)
-            all_required_tracks.update(comp_case.track_configs.keys())
+        comparative_cases = [builder.build() for builder in self._comparative_case_builders]
+        all_required_tracks = dict.fromkeys(
+            track for case in comparative_cases for track in case.track_configs
+        )
 
         # Validate all required tracks exist upfront (fail fast)
         missing_tracks = [t for t in all_required_tracks if not self._track_manager.has_track(t)]
