@@ -32,6 +32,15 @@ MAX_FIELD_DISPLAY_LENGTH = 60
 TRUNCATION_SUFFIX = "..."
 
 
+def calculate_pass_rate(
+    total_cases: int, total_passed: int, original_counts: EvalStats | None = None
+) -> float:
+    """Return the pass percentage for the full run when the report is filtered."""
+    if original_counts and original_counts[0] > 0:
+        total_cases, total_passed, _, _ = original_counts
+    return (total_passed / total_cases) * 100 if total_cases > 0 else 0.0
+
+
 def truncate_field_value(value: str, max_length: int = MAX_FIELD_DISPLAY_LENGTH) -> str:
     """
     Truncate long field values for display.
