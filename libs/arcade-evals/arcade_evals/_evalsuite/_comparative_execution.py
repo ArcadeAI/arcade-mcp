@@ -17,6 +17,7 @@ from arcade_evals._evalsuite._types import (
     PASS_RULE_LAST,
     ComparativeCase,
     EvalRubric,
+    _create_eval_semaphore,
 )
 
 if TYPE_CHECKING:
@@ -183,7 +184,7 @@ class _EvalSuiteComparativeMixin:
             }
 
         # Prepare all async tasks for parallel execution
-        semaphore = asyncio.Semaphore(self.max_concurrent)
+        semaphore = _create_eval_semaphore(self.max_concurrent)
         tasks: list[tuple[str, Any]] = []  # (track_name, task)
 
         for comp_case in comparative_cases:

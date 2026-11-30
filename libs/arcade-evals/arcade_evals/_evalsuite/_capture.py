@@ -10,7 +10,7 @@ import asyncio
 import random
 from typing import TYPE_CHECKING, Any
 
-from arcade_evals._evalsuite._types import _resolve_seed_spec
+from arcade_evals._evalsuite._types import _create_eval_semaphore, _resolve_seed_spec
 from arcade_evals.capture import CapturedCase, CapturedRun, CapturedToolCall, CaptureResult
 
 if TYPE_CHECKING:
@@ -101,7 +101,7 @@ class _EvalSuiteCaptureMixin:
             raise ValueError("num_runs must be >= 1")
 
         all_captured: list[CapturedCase] = []
-        semaphore = asyncio.Semaphore(self.max_concurrent)
+        semaphore = _create_eval_semaphore(self.max_concurrent)
 
         async def capture_case(
             case: EvalCase,
