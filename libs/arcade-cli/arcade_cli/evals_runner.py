@@ -260,7 +260,7 @@ async def run_evaluations(
     seed: str | int,
     multi_run_pass_rule: str,
     include_context: bool = False,
-) -> None:
+) -> int:
     """
     Run evaluation suites and display results.
 
@@ -279,6 +279,9 @@ async def run_evaluations(
         seed: Seed policy ("constant", "random", or an integer seed).
         multi_run_pass_rule: How to determine pass/warn for multi-run cases.
         include_context: Whether to include system_message and additional_messages.
+
+    Returns:
+        CLI exit code 1 if every evaluation task failed, or 0 otherwise.
     """
     tasks = []
 
@@ -356,7 +359,7 @@ async def run_evaluations(
 
     if not all_evaluations:
         console.print("\n[bold red]❌ No evaluations completed successfully.[/bold red]")
-        return
+        return 1 if failed and not successful else 0
 
     # Filter to show only failed evaluations if requested
     original_counts = None
@@ -379,6 +382,7 @@ async def run_evaluations(
     # Summary when there were failures
     if failed:
         console.print(f"\n[bold]Summary:[/bold] {len(successful)} succeeded, {len(failed)} failed")
+    return 0
 
 
 async def run_capture(
@@ -391,7 +395,7 @@ async def run_capture(
     console: Console,
     num_runs: int,
     seed: str | int,
-) -> None:
+) -> int:
     """
     Run evaluation suites in capture mode and output results.
 
@@ -408,6 +412,9 @@ async def run_capture(
         console: Rich console for output.
         num_runs: Number of runs per case.
         seed: Seed policy ("constant", "random", or an integer seed).
+
+    Returns:
+        CLI exit code 1 if every capture task failed, or 0 otherwise.
     """
     tasks = []
 
@@ -475,7 +482,7 @@ async def run_capture(
 
     if not all_captures:
         console.print("\n[bold red]❌ No captures completed successfully.[/bold red]")
-        return
+        return 1 if failed and not successful else 0
 
     # Parse output formats (handles comma-separated and "all")
     output_formats = parse_output_formats(output_format, console)
@@ -493,10 +500,10 @@ async def run_capture(
             console.print(
                 f"\n[red]❌ Error: Permission denied creating directory {parent_dir}[/red]"
             )
-            return
+            return 0
         except OSError as e:
             console.print(f"\n[red]❌ Error creating directory: {e}[/red]")
-            return
+            return 0
 
         for fmt in output_formats:
             # Define file_path early so it's available in exception handlers
@@ -538,3 +545,4 @@ async def run_capture(
     # Summary when there were failures
     if failed:
         console.print(f"\n[bold]Summary:[/bold] {len(successful)} succeeded, {len(failed)} failed")
+    return 0
