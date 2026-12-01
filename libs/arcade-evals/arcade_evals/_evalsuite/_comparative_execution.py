@@ -99,7 +99,7 @@ class _EvalSuiteComparativeMixin:
             suite=self,
             name=name,
             user_message=user_message,
-            system_message=system_message or self.system_message,
+            system_message=system_message if system_message is not None else self.system_message,
             additional_messages=additional_messages,
             rubric=rubric or self.rubric,
         )
