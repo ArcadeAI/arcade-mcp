@@ -598,9 +598,12 @@ class HTTPSessionManager:
             logger.debug("Creating new transport")
             async with self._session_creation_lock:
                 max_sessions = self._max_sessions()
-                if max_sessions is not None and len(self._server_instances) >= max_sessions:
+                live_sessions = sum(
+                    1 for t in self._server_instances.values() if not t.is_terminated
+                )
+                if max_sessions is not None and live_sessions >= max_sessions:
                     logger.warning(
-                        f"Refusing a new session: {len(self._server_instances)} sessions are open "
+                        f"Refusing a new session: {live_sessions} live sessions are open "
                         f"(MCP_TRANSPORT_MAX_SESSIONS={max_sessions})"
                     )
                     response = _create_transport_error_response(
@@ -652,14 +655,16 @@ class HTTPSessionManager:
                                 exc_info=True,
                             )
                         finally:
-                            # Clean up on crash
+                            # Remove this session when its task ends, whether it
+                            # crashed or was terminated (e.g. by a DELETE), so a
+                            # finished session no longer counts against
+                            # max_sessions or lingers in the registry.
                             if (
                                 http_transport.mcp_session_id
                                 and http_transport.mcp_session_id in self._server_instances
-                                and not http_transport.is_terminated
                             ):
                                 logger.info(
-                                    f"Cleaning up crashed session {http_transport.mcp_session_id}"
+                                    f"Removing finished session {http_transport.mcp_session_id}"
                                 )
                                 del self._server_instances[http_transport.mcp_session_id]
 
