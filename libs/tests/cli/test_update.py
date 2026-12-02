@@ -444,6 +444,35 @@ class TestForkBackgroundCheck:
             assert call_kwargs.get("creationflags") == 0x08000200
             assert call_kwargs.get("close_fds") is True
 
+    @pytest.mark.parametrize("platform", ["darwin", "linux", "win32"])
+    def test_starts_helper_in_config_dir(self, platform: str) -> None:
+        """The helper must not start in the caller's folder, which may hold planted modules."""
+        with (
+            patch("arcade_cli.update.read_update_cache", return_value=None),
+            patch("arcade_cli.update.should_check_for_update", return_value=True),
+            patch("arcade_cli.update.background_helper_cwd", return_value="/cfg"),
+            patch("arcade_cli.update.sys") as mock_sys,
+            patch("arcade_cli.update.subprocess.Popen") as mock_popen,
+            patch("arcade_cli.update.build_windows_hidden_startupinfo", return_value=None),
+        ):
+            mock_sys.platform = platform
+            mock_sys.executable = "python"
+            fork_background_check()
+            assert mock_popen.call_args[1]["cwd"] == "/cfg"
+
+    def test_does_not_spawn_when_config_dir_unavailable(self) -> None:
+        with (
+            patch("arcade_cli.update.read_update_cache", return_value=None),
+            patch("arcade_cli.update.should_check_for_update", return_value=True),
+            patch(
+                "arcade_cli.update.background_helper_cwd",
+                side_effect=PermissionError("read-only home"),
+            ),
+            patch("arcade_cli.update.subprocess.Popen") as mock_popen,
+        ):
+            fork_background_check()
+            mock_popen.assert_not_called()
+
     def test_does_not_spawn_when_check_not_needed(self) -> None:
         """When cache is fresh, no subprocess is spawned."""
         fresh_cache = UpdateCache(latest_version="1.0.0", checked_at=time.time())

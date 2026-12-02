@@ -5,6 +5,8 @@ import sys
 from pathlib import PureWindowsPath
 from unittest.mock import patch
 
+import pytest
+
 from arcade_core.usage.usage_service import UsageService
 
 
@@ -150,3 +152,37 @@ def test_capture_windows_uses_pythonw_from_path_when_available() -> None:
     args, _kwargs = mock_popen.call_args
     cmd = args[0]
     assert cmd[0] == path_pythonw
+
+
+@pytest.mark.parametrize("platform", ["linux", "darwin", "win32"])
+def test_capture_starts_helper_in_config_dir(platform: str) -> None:
+    service = UsageService()
+
+    with (
+        patch("arcade_core.usage.usage_service.is_tracking_enabled", return_value=True),
+        patch("arcade_core.usage.usage_service.background_helper_cwd", return_value="/cfg"),
+        patch.object(sys, "platform", platform),
+        patch("arcade_core.usage.usage_service.shutil.which", return_value=None),
+        patch.object(subprocess, "STARTUPINFO", _DummyStartupInfo, create=True),
+        patch("arcade_core.usage.usage_service.subprocess.Popen") as mock_popen,
+    ):
+        service.capture("event", "distinct-id", {"k": "v"})
+
+    _, kwargs = mock_popen.call_args
+    assert kwargs["cwd"] == "/cfg"
+
+
+def test_capture_skips_when_config_dir_unavailable() -> None:
+    service = UsageService()
+
+    with (
+        patch("arcade_core.usage.usage_service.is_tracking_enabled", return_value=True),
+        patch(
+            "arcade_core.usage.usage_service.background_helper_cwd",
+            side_effect=PermissionError("read-only home"),
+        ),
+        patch("arcade_core.usage.usage_service.subprocess.Popen") as mock_popen,
+    ):
+        service.capture("event", "distinct-id", {"k": "v"})
+
+    mock_popen.assert_not_called()
