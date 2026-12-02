@@ -251,6 +251,44 @@ class TestIdleExpiry:
             assert session_id in manager._server_instances
 
     @pytest.mark.asyncio
+    @pytest.mark.parametrize("activity", ["request_starts", "request_finishes"])
+    async def test_session_that_becomes_active_during_cleanup_is_not_closed(
+        self, mcp_server: MCPServer, monkeypatch: pytest.MonkeyPatch, activity: str
+    ) -> None:
+        now = [1000.0]
+        monkeypatch.setattr(
+            "arcade_mcp_server.transports.http_session_manager._now",
+            lambda: now[0],
+        )
+        manager = HTTPSessionManager(mcp_server, json_response=True, session_timeout_seconds=60)
+        async with manager.run():
+            first = await initialize(manager)
+            second = await initialize(manager)
+            now[0] += 1000  # both sessions are idle when cleanup starts
+
+            # Closing the first session yields, and the second session sees
+            # activity while cleanup is waiting.
+            first_transport = manager._server_instances[first]
+            second_transport = manager._server_instances[second]
+            original_terminate = first_transport.terminate
+
+            async def terminate_then_touch_second() -> None:
+                await original_terminate()
+                if activity == "request_starts":
+                    manager._active_requests[second] = 1
+                else:
+                    manager._last_activity[second] = now[0]
+
+            monkeypatch.setattr(first_transport, "terminate", terminate_then_touch_second)
+            assert list(manager._last_activity) == [first, second]  # cleanup visits first
+
+            await manager._close_idle_sessions()
+
+            assert first not in manager._server_instances
+            assert manager._server_instances.get(second) is second_transport
+            assert not second_transport.is_terminated
+
+    @pytest.mark.asyncio
     async def test_background_cleanup_closes_idle_sessions(self, mcp_server: MCPServer) -> None:
         manager = HTTPSessionManager(
             mcp_server,

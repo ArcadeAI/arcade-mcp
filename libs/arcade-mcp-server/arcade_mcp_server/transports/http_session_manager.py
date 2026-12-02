@@ -342,19 +342,26 @@ class HTTPSessionManager:
         """Close every session idle for longer than ``session_timeout_seconds``."""
         if self.session_timeout_seconds is None:
             return
-        cutoff = _now() - self.session_timeout_seconds
-        idle = [
-            session_id
-            for session_id, last_activity in self._last_activity.items()
-            if last_activity < cutoff and not self._active_requests.get(session_id)
-        ]
-        for session_id in idle:
+        for session_id in list(self._last_activity):
+            # Check each session right before closing it, not from a snapshot:
+            # terminate() yields, and meanwhile a session can start a request or
+            # finish one (refreshing its timer). No await between check and forget.
+            if not self._is_idle(session_id):
+                continue
             transport = self._server_instances.get(session_id)
             self._forget_session(session_id)
             if transport is not None:
                 logger.info(f"Closing idle session {session_id}")
                 with anyio.CancelScope(shield=True):
                     await transport.terminate()
+
+    def _is_idle(self, session_id: str) -> bool:
+        last_activity = self._last_activity.get(session_id)
+        if last_activity is None or self.session_timeout_seconds is None:
+            return False
+        if self._active_requests.get(session_id):
+            return False
+        return last_activity < _now() - self.session_timeout_seconds
 
     def _forget_session(self, session_id: str) -> None:
         self._server_instances.pop(session_id, None)
