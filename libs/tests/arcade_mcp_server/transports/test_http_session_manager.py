@@ -1,5 +1,6 @@
 from unittest.mock import AsyncMock, patch
 
+import anyio
 import pytest
 from arcade_mcp_server.transports.http_session_manager import (
     MCP_SESSION_ID_HEADER,
@@ -195,3 +196,125 @@ class TestHTTPSessionManagerStateful:
 
         # After context exit, sessions should be cleared
         assert len(manager._server_instances) == 0
+
+
+def _scope(method: str, body: bytes = b"") -> dict:
+    headers = [
+        (b"accept", b"application/json, text/event-stream"),
+        (b"content-type", b"application/json"),
+    ]
+    if body:
+        headers.append((b"content-length", str(len(body)).encode()))
+    return {"type": "http", "method": method, "path": "/mcp", "headers": headers}
+
+
+def _receive(body: bytes):
+    """The request body once, then a client disconnect."""
+    sent = False
+
+    async def receive():
+        nonlocal sent
+        if sent:
+            await anyio.sleep(0)
+            return {"type": "http.disconnect"}
+        sent = True
+        return {"type": "http.request", "body": body, "more_body": False}
+
+    return receive
+
+
+def _status(send: AsyncMock) -> int:
+    for call in send.call_args_list:
+        message = call.args[0]
+        if message.get("type") == "http.response.start":
+            return message["status"]
+    raise AssertionError("no response was sent")
+
+
+INITIALIZE = (
+    b'{"jsonrpc":"2.0","id":1,"method":"initialize","params":{"protocolVersion":"2025-11-25",'
+    b'"capabilities":{},"clientInfo":{"name":"t","version":"0"}}}'
+)
+
+
+class TestHTTPSessionManagerSessionCreation:
+    """Only an initialize request opens a session, up to transport.max_sessions."""
+
+    @pytest.mark.asyncio
+    async def test_non_initialize_post_without_session_creates_no_session(self, mcp_server):
+        manager = HTTPSessionManager(server=mcp_server, stateless=False)
+        body = b'{"jsonrpc":"2.0","id":1,"method":"tools/list"}'
+        send = AsyncMock()
+
+        with anyio.fail_after(10):
+            async with manager.run():
+                await manager.handle_request(_scope("POST", body), _receive(body), send)
+                assert _status(send) == 400
+                assert len(manager._server_instances) == 0
+
+    @pytest.mark.asyncio
+    async def test_get_without_session_creates_no_session(self, mcp_server):
+        manager = HTTPSessionManager(server=mcp_server, stateless=False)
+        send = AsyncMock()
+
+        with anyio.fail_after(10):
+            async with manager.run():
+                await manager.handle_request(_scope("GET"), _receive(b""), send)
+                assert _status(send) == 400
+                assert len(manager._server_instances) == 0
+
+    @pytest.mark.asyncio
+    async def test_initialize_refused_when_max_sessions_reached(self, mcp_server):
+        mcp_server.settings.transport.max_sessions = 1
+        manager = HTTPSessionManager(server=mcp_server, stateless=False)
+        existing = AsyncMock()
+        existing.is_terminated = False
+        manager._server_instances["existing"] = existing
+        send = AsyncMock()
+
+        with anyio.fail_after(10):
+            async with manager.run():
+                await manager.handle_request(_scope("POST", INITIALIZE), _receive(INITIALIZE), send)
+                assert _status(send) == 503
+                assert list(manager._server_instances) == ["existing"]
+
+    @pytest.mark.asyncio
+    async def test_terminated_session_does_not_count_against_max_sessions(self, mcp_server):
+        # A session that has ended (e.g. after a DELETE) must not keep occupying
+        # the cap, or new initialize requests would be refused forever.
+        mcp_server.settings.transport.max_sessions = 1
+        manager = HTTPSessionManager(server=mcp_server, stateless=False)
+        dead = AsyncMock()
+        dead.is_terminated = True
+        manager._server_instances["dead"] = dead
+        send = AsyncMock()
+
+        with patch(
+            "arcade_mcp_server.transports.http_session_manager.HTTPStreamableTransport"
+        ) as mock_transport_class:
+            mock_transport = AsyncMock()
+            mock_transport.mcp_session_id = "new"
+            mock_transport.is_terminated = False
+            mock_transport_class.return_value = mock_transport
+
+            with anyio.fail_after(10):
+                async with manager.run():
+                    # Don't actually start the session task; we only check the cap.
+                    manager._task_group.start = AsyncMock()
+                    await manager.handle_request(
+                        _scope("POST", INITIALIZE), _receive(INITIALIZE), send
+                    )
+
+                    # Check inside manager.run(): on exit it clears the registry.
+                    # The dead session did not occupy the cap: the request was not
+                    # refused with 503, and a new session was created instead.
+                    statuses = [
+                        call.args[0]["status"]
+                        for call in send.call_args_list
+                        if call.args
+                        and isinstance(call.args[0], dict)
+                        and call.args[0].get("type") == "http.response.start"
+                    ]
+                    assert 503 not in statuses
+                    mock_transport_class.assert_called_once()
+                    assert "new" in manager._server_instances
