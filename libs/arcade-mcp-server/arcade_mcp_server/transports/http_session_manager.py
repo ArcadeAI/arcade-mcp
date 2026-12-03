@@ -655,16 +655,18 @@ class HTTPSessionManager:
                                 exc_info=True,
                             )
                         finally:
-                            # Remove this session when its task ends, whether it
-                            # crashed or was terminated (e.g. by a DELETE), so a
-                            # finished session no longer counts against
-                            # max_sessions or lingers in the registry.
+                            # Clean up on crash. A session terminated by a DELETE is
+                            # left in the registry on purpose, so a later request with
+                            # its id still gets the 404 the client needs to start over;
+                            # it no longer counts against max_sessions (see the cap
+                            # above, which only counts live sessions).
                             if (
                                 http_transport.mcp_session_id
                                 and http_transport.mcp_session_id in self._server_instances
+                                and not http_transport.is_terminated
                             ):
                                 logger.info(
-                                    f"Removing finished session {http_transport.mcp_session_id}"
+                                    f"Cleaning up crashed session {http_transport.mcp_session_id}"
                                 )
                                 del self._server_instances[http_transport.mcp_session_id]
 
