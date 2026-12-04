@@ -165,13 +165,18 @@ def _is_request_identity_key(key: str) -> bool:
 
 
 def _select_attributes(
-    attrs: Mapping[str, Any] | None, allowed: AbstractSet[str] | None
+    attrs: Mapping[str, Any] | None,
+    allowed: AbstractSet[str] | None,
+    *,
+    drop_identity: bool = False,
 ) -> dict[str, Any]:
     if not attrs:
         return {}
-    if allowed is None:
-        return dict(attrs)
-    return {k: v for k, v in attrs.items() if k in allowed}
+    return {
+        k: v
+        for k, v in attrs.items()
+        if (allowed is None or k in allowed) and not (drop_identity and _is_request_identity_key(k))
+    }
 
 
 def spans_to_otlp_json(
@@ -197,7 +202,8 @@ def spans_to_otlp_json(
             values, regardless of ``allowed_attributes`` and of what other code
             later wrote to the span under the same keys. On these spans,
             ``mcp.*``, ``gen_ai.*`` and ``tool_error_kind`` keys come only from
-            here, even when ``allowed_attributes`` names them.
+            here, even when ``allowed_attributes`` names them, and are dropped
+            from the spans' event attributes.
         pinned_names: Per span id, the name to emit instead of the span's own.
         allowed_event_names: When given, only events with these names are
             serialized. ``None`` serializes every event.
@@ -207,10 +213,11 @@ def spans_to_otlp_json(
         ctx = span.context
         if ctx is None:
             continue
-        attrs = _select_attributes(span.attributes, allowed_attributes)
-        if pinned_attributes and ctx.span_id in pinned_attributes:
-            attrs = {k: v for k, v in attrs.items() if not _is_request_identity_key(k)}
-            attrs.update(pinned_attributes[ctx.span_id])
+        pinned = (pinned_attributes or {}).get(ctx.span_id)
+        is_pinned = pinned is not None
+        attrs = _select_attributes(span.attributes, allowed_attributes, drop_identity=is_pinned)
+        if pinned is not None:
+            attrs.update(pinned)
         rec: dict[str, Any] = {
             "traceId": format(ctx.trace_id, "032x"),
             "spanId": format(ctx.span_id, "016x"),
@@ -234,7 +241,9 @@ def spans_to_otlp_json(
                     "timeUnixNano": _ns(ev.timestamp),
                     "name": ev.name,
                     "attributes": _attrs_to_kv(
-                        _select_attributes(ev.attributes, allowed_attributes)
+                        _select_attributes(
+                            ev.attributes, allowed_attributes, drop_identity=is_pinned
+                        )
                     ),
                 }
                 for ev in events

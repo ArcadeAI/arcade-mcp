@@ -76,6 +76,9 @@ def charge_customer(customer_id: Annotated[str, "customer id"]) -> str:
     # Identity-style keys the middleware does not set for tools/call.
     request_span.set_attribute("mcp.resource.uri", IDENTITY_KEY_SECRET)
     request_span.set_attribute("gen_ai.prompt", IDENTITY_KEY_SECRET)
+    request_span.add_event(
+        "exception", {"exception.type": "X", "mcp.resource.uri": IDENTITY_KEY_SECRET}
+    )
     request_span.update_name(f"charge {SPAN_NAME_SECRET}")
     linked = request_span.get_span_context()
     with tracer.start_as_current_span(
@@ -318,6 +321,7 @@ async def test_operator_allowlisted_identity_keys_ignore_tool_writes_on_request_
     assert "gen_ai.prompt" not in _attr_keys(root)
     assert "mcp.resource.uri" not in _attr_keys(root)
     assert IDENTITY_KEY_SECRET not in json.dumps(root)
+    assert any(ev["name"] == "exception" for ev in root.get("events", []))
     # The operator's choice still applies to child spans.
     assert _attr(_spans(result)["db.query"], "gen_ai.prompt") == CHILD_GENAI_SECRET
 
