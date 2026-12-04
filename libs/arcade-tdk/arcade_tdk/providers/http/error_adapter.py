@@ -20,6 +20,9 @@ logger = logging.getLogger(__name__)
 
 RATE_HEADERS = ("retry-after", "x-ratelimit-reset", "x-ratelimit-reset-ms")
 
+# A larger ``x-ratelimit-reset`` is a Unix time (as GitHub sends it), not a delay in seconds.
+_EPOCH_SECONDS_THRESHOLD = 1_000_000_000
+
 
 class BaseHTTPErrorMapper:
     """Base class for HTTP error mapping functionality."""
@@ -91,6 +94,9 @@ class BaseHTTPErrorMapper:
             key = next((h for h in RATE_HEADERS if headers.get(h) == val), "")
             if key.endswith("ms"):
                 return int(val)
+            if key == "x-ratelimit-reset" and int(val) >= _EPOCH_SECONDS_THRESHOLD:
+                now = int(datetime.now(timezone.utc).timestamp())
+                return max(int(val) - now, 0) * 1_000
             return int(val) * 1_000
         # Rate limit header is an absolute date
         try:
