@@ -12,9 +12,11 @@ from arcade_core.errors import (
 
 logger = logging.getLogger(__name__)
 
-# Google's error text can echo request values back (e.g. "File not found: <fileId>."), so it
-# never reaches the agent: the agent gets a fixed message per error class, and Google's text
-# goes to developer_message.
+# The agent gets a fixed message per error class. For a 4xx, Google's own text follows it,
+# labeled as Google's: it says what was wrong with the call, often by quoting the call's
+# arguments, and that is what the agent needs to fix it. Server errors, rate limits, quotas and
+# disabled APIs get the fixed message only, because nothing in Google's text helps the agent
+# there. Google's full error always goes to developer_message.
 RATE_LIMITED_MESSAGE = "Google is rate-limiting requests for this account. Retry shortly."
 SERVER_ERROR_MESSAGE = (
     "Google could not complete the request because of a problem on its side. Retry shortly."
@@ -47,11 +49,8 @@ REFUSED_MESSAGE = (
     "if they are right, this account may not have access to the item."
 )
 UNEXPECTED_RESPONSE_MESSAGE = "Google returned a response the tool could not use."
-# googleapiclient raises BatchError without a response before sending anything (too many calls,
-# a media request in the batch) or while reading a batch response's part IDs. Retrying the
-# same call cannot fix any of these.
-BATCH_FAILED_MESSAGE = (
-    "The Google batch request could not be built or read, so it was not completed. "
+BATCH_NOT_SENT_MESSAGE = (
+    "The tool built a Google batch request that Google does not accept, so nothing was sent. "
     "Retrying the same call will not help."
 )
 INVALID_JSON_MESSAGE = "Google returned a response that is not valid JSON. Retry shortly."
@@ -76,6 +75,15 @@ _FORBIDDEN_REASON_MESSAGES = {
     "SERVICE_DISABLED": API_DISABLED_MESSAGE,
 }
 _RATE_LIMIT_MESSAGES = {RATE_LIMITED_MESSAGE, QUOTA_EXCEEDED_MESSAGE}
+_FIXED_ONLY_MESSAGES = set(_FORBIDDEN_REASON_MESSAGES.values())
+
+# googleapiclient raises a BatchError without a response from BatchHttpRequest.add(), before
+# anything is sent, with one of these reasons. Its other response-less BatchError comes from
+# reading the part IDs of a batch response Google already returned with a 2xx status.
+_BATCH_NOT_SENT_REASONS = (
+    "Exceeded the maximum calls",
+    "Media requests cannot be used in a batch request",
+)
 
 
 def _google_reasons(error: Any) -> list[str]:
@@ -90,7 +98,7 @@ def _google_reasons(error: Any) -> list[str]:
     ]
 
 
-def _safe_message_for_status(status_code: int, error: Any) -> str:
+def _fixed_message_for_status(status_code: int, error: Any) -> str:
     """Return the fixed, agent-facing message for an HTTP status from Google."""
     if status_code == 403:
         for reason in _google_reasons(error):
@@ -176,7 +184,10 @@ class GoogleErrorAdapter:
         if status_code is None:
             status_code = error.status_code
 
-        message = _safe_message_for_status(status_code, error)
+        message = _fixed_message_for_status(status_code, error)
+        google_text = str(getattr(error, "reason", None) or "").strip()
+        if 400 <= status_code < 500 and message not in _FIXED_ONLY_MESSAGES and google_text:
+            message = f"{message} Google's error message: {google_text}"
         developer_message = self._build_developer_message(status_code, error)
 
         # Build extra metadata
@@ -214,17 +225,17 @@ class GoogleErrorAdapter:
             if isinstance(status, int):
                 return self._map_http_error(exc, status_code=status)
 
-            # No response: the request was never sent, or its batch response could not be
-            # read. Not something Google refused, and not fixed by a retry.
-            reason = getattr(exc, "reason", None)
-            return FatalToolError(
-                message=BATCH_FAILED_MESSAGE,
-                developer_message=f"Google API batch operation failed: {reason}",
-                extra={
-                    "service": self.slug,
-                    "error_type": "BatchError",
-                },
-            )
+            reason = str(getattr(exc, "reason", None) or "")
+            if reason.startswith(_BATCH_NOT_SENT_REASONS):
+                return FatalToolError(
+                    message=BATCH_NOT_SENT_MESSAGE,
+                    developer_message=f"Google API batch request not sent: {reason}",
+                    extra={
+                        "service": self.slug,
+                        "error_type": "BatchError",
+                    },
+                )
+            return self._map_http_error(exc, status_code=200)
 
         if isinstance(exc, errors_module.HttpError):
             return self._map_http_error(exc)
