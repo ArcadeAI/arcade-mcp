@@ -635,6 +635,125 @@ class TestGoogleErrorAdapter:
             assert INJECTED in result.developer_message
             assert result.can_retry is False
 
+    @pytest.mark.parametrize(
+        ("reason", "message_name", "expected_type", "expected_kind", "can_retry"),
+        [
+            (
+                "userRateLimitExceeded",
+                "RATE_LIMITED_MESSAGE",
+                UpstreamRateLimitError,
+                ErrorKind.UPSTREAM_RUNTIME_RATE_LIMIT,
+                True,
+            ),
+            (
+                "rateLimitExceeded",
+                "RATE_LIMITED_MESSAGE",
+                UpstreamRateLimitError,
+                ErrorKind.UPSTREAM_RUNTIME_RATE_LIMIT,
+                True,
+            ),
+            (
+                "RATE_LIMIT_EXCEEDED",
+                "RATE_LIMITED_MESSAGE",
+                UpstreamRateLimitError,
+                ErrorKind.UPSTREAM_RUNTIME_RATE_LIMIT,
+                True,
+            ),
+            (
+                "quotaExceeded",
+                "QUOTA_EXCEEDED_MESSAGE",
+                UpstreamRateLimitError,
+                ErrorKind.UPSTREAM_RUNTIME_RATE_LIMIT,
+                True,
+            ),
+            (
+                "dailyLimitExceeded",
+                "QUOTA_EXCEEDED_MESSAGE",
+                UpstreamRateLimitError,
+                ErrorKind.UPSTREAM_RUNTIME_RATE_LIMIT,
+                True,
+            ),
+            (
+                "storageQuotaExceeded",
+                "STORAGE_QUOTA_MESSAGE",
+                UpstreamError,
+                ErrorKind.UPSTREAM_RUNTIME_AUTH_ERROR,
+                False,
+            ),
+            (
+                "accessNotConfigured",
+                "API_DISABLED_MESSAGE",
+                UpstreamError,
+                ErrorKind.UPSTREAM_RUNTIME_AUTH_ERROR,
+                False,
+            ),
+            (
+                "SERVICE_DISABLED",
+                "API_DISABLED_MESSAGE",
+                UpstreamError,
+                ErrorKind.UPSTREAM_RUNTIME_AUTH_ERROR,
+                False,
+            ),
+            (
+                "insufficientPermissions",
+                "FORBIDDEN_MESSAGE",
+                UpstreamError,
+                ErrorKind.UPSTREAM_RUNTIME_AUTH_ERROR,
+                False,
+            ),
+            (
+                "ACCESS_TOKEN_SCOPE_INSUFFICIENT",
+                "FORBIDDEN_MESSAGE",
+                UpstreamError,
+                ErrorKind.UPSTREAM_RUNTIME_AUTH_ERROR,
+                False,
+            ),
+            (
+                f"rateLimitExceeded {INJECTED}",
+                "FORBIDDEN_MESSAGE",
+                UpstreamError,
+                ErrorKind.UPSTREAM_RUNTIME_AUTH_ERROR,
+                False,
+            ),
+        ],
+    )
+    def test_map_http_error_403_message_follows_google_reason(
+        self, reason, message_name, expected_type, expected_kind, can_retry
+    ):
+        """Google sends rate limits, quotas and disabled APIs as 403s, told apart by reason."""
+        mock_error = Mock()
+        mock_error.status_code = 403
+        mock_error.reason = f"Google said: {INJECTED}"
+        mock_error.error_details = [{"message": f"Google said: {INJECTED}", "reason": reason}]
+        mock_error.uri = "https://www.googleapis.com/drive/v3/files/abc"
+        mock_error.method_ = "get"
+        mock_error.resp = Mock()
+        mock_error.resp.headers = {}
+
+        result = self.adapter._map_http_error(mock_error)
+
+        assert result.message == getattr(ga, message_name)
+        assert INJECTED not in result.message
+        assert INJECTED in result.developer_message
+        assert reason in result.developer_message
+        assert type(result) is expected_type
+        assert result.kind == expected_kind
+        assert result.can_retry is can_retry
+
+    def test_map_http_error_reason_only_applies_to_403(self):
+        """A rate-limit reason on another status keeps that status's mapping."""
+        mock_error = Mock()
+        mock_error.status_code = 400
+        mock_error.reason = "Bad request"
+        mock_error.error_details = [{"reason": "rateLimitExceeded"}]
+        mock_error.uri = None
+        mock_error.method_ = None
+
+        result = self.adapter._map_http_error(mock_error)
+
+        assert result.message == ga.BAD_REQUEST_MESSAGE
+        assert type(result) is UpstreamError
+
 
 class TestGoogleErrorAdapterWithRealHttpError:
     """Run the adapter on googleapiclient's own exception classes and response parsing.
@@ -761,6 +880,142 @@ class TestGoogleErrorAdapterWithRealHttpError:
         assert result.can_retry is True
         assert result.retry_after_ms == 1_000
         assert result.message == ga.RATE_LIMITED_MESSAGE
+
+    def test_forbidden_user_rate_limit_is_rate_limit_error(self, gapi):
+        exc = self._http_error(
+            gapi,
+            403,
+            "Forbidden",
+            {
+                "error": {
+                    "code": 403,
+                    "message": f"User rate limit exceeded for {INJECTED}",
+                    "errors": [
+                        {
+                            "message": f"User rate limit exceeded for {INJECTED}",
+                            "domain": "usageLimits",
+                            "reason": "userRateLimitExceeded",
+                        }
+                    ],
+                }
+            },
+            "https://www.googleapis.com/drive/v3/files",
+        )
+
+        result = self.adapter.from_exception(exc)
+
+        assert INJECTED not in result.message
+        assert INJECTED in result.developer_message
+        assert isinstance(result, UpstreamRateLimitError)
+        assert result.can_retry is True
+        assert result.message == ga.RATE_LIMITED_MESSAGE
+
+    def test_forbidden_storage_quota_gets_storage_message(self, gapi):
+        exc = self._http_error(
+            gapi,
+            403,
+            "Forbidden",
+            {
+                "error": {
+                    "code": 403,
+                    "message": f"The user's Drive storage quota has been exceeded. {INJECTED}",
+                    "errors": [
+                        {
+                            "message": "The user's Drive storage quota has been exceeded.",
+                            "domain": "usageLimits",
+                            "reason": "storageQuotaExceeded",
+                        }
+                    ],
+                }
+            },
+            "https://www.googleapis.com/upload/drive/v3/files",
+        )
+
+        result = self.adapter.from_exception(exc)
+
+        assert INJECTED not in result.message
+        assert INJECTED in result.developer_message
+        assert result.can_retry is False
+        assert result.message == ga.STORAGE_QUOTA_MESSAGE
+
+    def test_forbidden_error_info_details_are_read(self, gapi):
+        """Newer APIs send google.rpc.ErrorInfo in details, which googleapiclient prefers."""
+        exc = self._http_error(
+            gapi,
+            403,
+            "Forbidden",
+            {
+                "error": {
+                    "code": 403,
+                    "message": f"Quota exceeded for quota metric {INJECTED}",
+                    "status": "PERMISSION_DENIED",
+                    "details": [
+                        {
+                            "@type": "type.googleapis.com/google.rpc.ErrorInfo",
+                            "reason": "RATE_LIMIT_EXCEEDED",
+                            "domain": "googleapis.com",
+                        }
+                    ],
+                    "errors": [{"message": INJECTED, "reason": "insufficientPermissions"}],
+                }
+            },
+            "https://sheets.googleapis.com/v4/spreadsheets/abc",
+        )
+
+        result = self.adapter.from_exception(exc)
+
+        assert INJECTED not in result.message
+        assert isinstance(result, UpstreamRateLimitError)
+        assert result.message == ga.RATE_LIMITED_MESSAGE
+
+    def test_forbidden_insufficient_permissions_keeps_forbidden_message(self, gapi):
+        exc = self._http_error(
+            gapi,
+            403,
+            "Forbidden",
+            {
+                "error": {
+                    "code": 403,
+                    "message": f"Insufficient Permission: {INJECTED}",
+                    "errors": [
+                        {
+                            "message": f"Insufficient Permission: {INJECTED}",
+                            "domain": "global",
+                            "reason": "insufficientPermissions",
+                        }
+                    ],
+                }
+            },
+            "https://gmail.googleapis.com/gmail/v1/users/me/messages",
+        )
+
+        result = self.adapter.from_exception(exc)
+
+        assert INJECTED not in result.message
+        assert INJECTED in result.developer_message
+        assert result.can_retry is False
+        assert result.message == ga.FORBIDDEN_MESSAGE
+
+    def test_forbidden_unknown_reason_stays_out_of_message(self, gapi):
+        exc = self._http_error(
+            gapi,
+            403,
+            "Forbidden",
+            {
+                "error": {
+                    "code": 403,
+                    "message": "Forbidden",
+                    "errors": [{"message": "Forbidden", "reason": INJECTED}],
+                }
+            },
+            "https://www.googleapis.com/drive/v3/files/abc",
+        )
+
+        result = self.adapter.from_exception(exc)
+
+        assert INJECTED not in result.message
+        assert INJECTED in result.developer_message
+        assert result.message == ga.FORBIDDEN_MESSAGE
 
     def test_batch_error_without_response(self, gapi):
         errors, _ = gapi

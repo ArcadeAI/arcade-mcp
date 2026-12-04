@@ -26,6 +26,17 @@ FORBIDDEN_MESSAGE = (
     "or the account may have reached a usage limit. "
     "Check access to the item, or re-authorize with the required scopes."
 )
+QUOTA_EXCEEDED_MESSAGE = (
+    "This account or app has reached a Google usage quota. "
+    "Wait before retrying; some quotas reset only once a day."
+)
+STORAGE_QUOTA_MESSAGE = (
+    "This Google account's storage is full. Free up space or add storage, then retry."
+)
+API_DISABLED_MESSAGE = (
+    "The Google API this tool calls is not enabled for the app's Google Cloud project. "
+    "Re-authorizing will not help; the app's administrator must enable the API."
+)
 NOT_FOUND_MESSAGE = (
     "Google could not find the requested item. Check the ID; "
     "if it is right, this account may not have access to the item."
@@ -51,16 +62,47 @@ INVALID_CHUNK_SIZE_MESSAGE = "The upload chunk size the tool set is not valid fo
 INVALID_NOTIFICATION_MESSAGE = "The Google notification channel configuration is not valid."
 
 
-def _safe_message_for_status(status_code: int) -> str:
+# Google sends rate limits, quotas and disabled APIs as 403s, told apart by the `reason` of an
+# entry in `errors[]` or of a google.rpc.ErrorInfo in `details[]`. These are fixed codes Google
+# defines, so matching them never lets Google's text into the agent-facing message.
+_FORBIDDEN_REASON_MESSAGES = {
+    "rateLimitExceeded": RATE_LIMITED_MESSAGE,
+    "userRateLimitExceeded": RATE_LIMITED_MESSAGE,
+    "RATE_LIMIT_EXCEEDED": RATE_LIMITED_MESSAGE,
+    "quotaExceeded": QUOTA_EXCEEDED_MESSAGE,
+    "dailyLimitExceeded": QUOTA_EXCEEDED_MESSAGE,
+    "storageQuotaExceeded": STORAGE_QUOTA_MESSAGE,
+    "accessNotConfigured": API_DISABLED_MESSAGE,
+    "SERVICE_DISABLED": API_DISABLED_MESSAGE,
+}
+_RATE_LIMIT_MESSAGES = {RATE_LIMITED_MESSAGE, QUOTA_EXCEEDED_MESSAGE}
+
+
+def _google_reasons(error: Any) -> list[str]:
+    """Return the `reason` codes from a parsed Google error body, in order."""
+    details = getattr(error, "error_details", None)
+    if not isinstance(details, list):
+        return []
+    return [
+        detail["reason"]
+        for detail in details
+        if isinstance(detail, dict) and isinstance(detail.get("reason"), str)
+    ]
+
+
+def _safe_message_for_status(status_code: int, error: Any) -> str:
     """Return the fixed, agent-facing message for an HTTP status from Google."""
+    if status_code == 403:
+        for reason in _google_reasons(error):
+            if reason in _FORBIDDEN_REASON_MESSAGES:
+                return _FORBIDDEN_REASON_MESSAGES[reason]
+        return FORBIDDEN_MESSAGE
     if status_code == 429:
         return RATE_LIMITED_MESSAGE
     if status_code >= 500:
         return SERVER_ERROR_MESSAGE
     if status_code == 401:
         return UNAUTHORIZED_MESSAGE
-    if status_code == 403:
-        return FORBIDDEN_MESSAGE
     if status_code == 404:
         return NOT_FOUND_MESSAGE
     if status_code == 400:
@@ -134,7 +176,7 @@ class GoogleErrorAdapter:
         if status_code is None:
             status_code = error.status_code
 
-        message = _safe_message_for_status(status_code)
+        message = _safe_message_for_status(status_code, error)
         developer_message = self._build_developer_message(status_code, error)
 
         # Build extra metadata
@@ -148,8 +190,7 @@ class GoogleErrorAdapter:
         if hasattr(error, "method_") and error.method_:
             extra["http_method"] = error.method_.upper()
 
-        # Special case for rate limiting
-        if status_code == 429:
+        if message in _RATE_LIMIT_MESSAGES:
             return UpstreamRateLimitError(
                 retry_after_ms=self._parse_retry_after(error),
                 message=message,
