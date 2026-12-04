@@ -8,13 +8,16 @@ import shutil
 import socket
 import subprocess
 import sys
+import threading
 import time
 from collections.abc import Iterator
+from http.server import BaseHTTPRequestHandler, HTTPServer
 from pathlib import Path
 
 import psutil
 import pytest
 from arcade_cli.start_command import (
+    StartCommand,
     StartCommandError,
     TokenRequiredError,
     fetch_well_known,
@@ -288,3 +291,70 @@ def test_well_known_documents_are_read_from_the_root_and_under_the_path(project:
             "issuer": "https://auth.example"
         }
         assert fetch_well_known(endpoint, "oauth-protected-resource") is None
+
+
+class _RecordingHandler(BaseHTTPRequestHandler):
+    received: list[dict[str, str]]
+
+    def do_POST(self) -> None:
+        self.received.append(dict(self.headers))
+        self.send_response(401)
+        self.end_headers()
+
+    do_GET = do_POST
+
+    def log_message(self, *args: object) -> None:
+        pass
+
+
+@pytest.fixture
+def foreign_listener() -> Iterator[tuple[int, list[dict[str, str]]]]:
+    """A listener on this machine, outside the start command's process tree, that records
+    the headers of every request it gets."""
+    received: list[dict[str, str]] = []
+    handler = type("Handler", (_RecordingHandler,), {"received": received})
+    server = HTTPServer(("127.0.0.1", 0), handler)
+    thread = threading.Thread(target=server.serve_forever, daemon=True)
+    thread.start()
+    try:
+        yield server.server_address[1], received
+    finally:
+        server.shutdown()
+        server.server_close()
+
+
+def test_a_fixed_port_held_by_another_process_gets_no_probe(
+    project: Path,
+    foreign_listener: tuple[int, list[dict[str, str]]],
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    # Another process binds the port picked for the server before the server does.
+    port, received = foreign_listener
+    monkeypatch.setattr("arcade_cli.start_command._free_port", lambda: port)
+    start = StartCommand(
+        command='python -c "import time; time.sleep(30)" --port 8000',
+        source="fastmcp",
+        port=8000,
+        path="/mcp",
+    )
+
+    with (
+        pytest.raises(StartCommandError, match="listened on no loopback port"),
+        run_locally(start, project, timeout=3, headers={"X-API-Key": "secret"}),
+    ):
+        pass
+
+    assert received == []
+
+
+def test_a_fixed_port_is_found_once_the_server_holds_it(project: Path) -> None:
+    start = StartCommand(
+        command="python fake_mcp.py --port 8000 --key-header X-API-Key --key k1",
+        source="fastmcp",
+        port=8000,
+        path="/mcp",
+    )
+
+    with run_locally(start, project, headers={"X-API-Key": "k1"}) as endpoint:
+        assert endpoint.handshake is not None
+        assert endpoint.handshake.server_name == "fake-mcp"
