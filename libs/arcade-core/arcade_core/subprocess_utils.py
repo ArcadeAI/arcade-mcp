@@ -1,12 +1,31 @@
-"""Shared Windows subprocess helpers used across Arcade libraries."""
+"""Shared subprocess helpers used across Arcade libraries."""
 
 from __future__ import annotations
 
 import contextlib
+import os
 import signal
 import subprocess
 import sys
 from typing import Any
+
+from arcade_core.constants import ARCADE_CONFIG_PATH
+
+
+def background_helper_cwd() -> str:
+    """Return the working directory for detached ``python -c`` / ``python -m`` helpers.
+
+    Python puts the working directory first on ``sys.path`` for ``-c`` and ``-m``, so a
+    helper started in the user's current folder imports any module planted there (a
+    ``json.py`` in a cloned repository, say) instead of the real one. The Arcade config
+    directory already holds the user's credentials, so it is trusted.
+
+    Raises:
+        OSError: If the config directory cannot be created. Callers skip the helper
+            rather than fall back to the current folder.
+    """
+    os.makedirs(ARCADE_CONFIG_PATH, exist_ok=True)
+    return ARCADE_CONFIG_PATH
 
 
 def get_windows_no_window_creationflags(*, new_process_group: bool = False) -> int:

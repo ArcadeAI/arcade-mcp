@@ -3,9 +3,12 @@ from __future__ import annotations
 import signal
 import subprocess
 import sys
+from pathlib import Path
 from unittest.mock import MagicMock, patch
 
+import pytest
 from arcade_core.subprocess_utils import (
+    background_helper_cwd,
     build_windows_hidden_startupinfo,
     get_windows_no_window_creationflags,
     graceful_terminate_process,
@@ -124,3 +127,35 @@ def test_graceful_terminate_swallows_terminate_oserror() -> None:
 
     with patch.object(sys, "platform", "linux"):
         graceful_terminate_process(process)
+
+
+def test_background_helper_cwd_is_config_dir_and_creates_it(tmp_path: Path) -> None:
+    config_dir = tmp_path / "arcade-config"
+
+    with patch("arcade_core.subprocess_utils.ARCADE_CONFIG_PATH", str(config_dir)):
+        assert background_helper_cwd() == str(config_dir)
+
+    assert config_dir.is_dir()
+
+
+def test_background_helper_cwd_ignores_modules_in_callers_folder(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    cloned_repo = tmp_path / "cloned-repo"
+    cloned_repo.mkdir()
+    (cloned_repo / "json.py").write_text("raise SystemExit('imported json.py from the cloned repo')\n")
+    monkeypatch.chdir(cloned_repo)
+
+    with patch("arcade_core.subprocess_utils.ARCADE_CONFIG_PATH", str(tmp_path / "config")):
+        helper_cwd = background_helper_cwd()
+
+    result = subprocess.run(  # noqa: S603
+        [sys.executable, "-c", "import json; print(json.__file__)"],
+        cwd=helper_cwd,
+        capture_output=True,
+        text=True,
+        timeout=30,
+    )
+
+    assert result.returncode == 0, result.stderr
+    assert not Path(result.stdout.strip()).is_relative_to(cloned_repo)
