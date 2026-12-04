@@ -255,7 +255,10 @@ def test_create_arcade_mcp_starts_with_otlp_endpoint_and_noop_providers(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     from opentelemetry import metrics, trace
-    from opentelemetry._logs import NoOpLoggerProvider, set_logger_provider
+    try:
+        from opentelemetry.logs import NoOpLoggerProvider, set_logger_provider
+    except ImportError:
+        from opentelemetry._logs import NoOpLoggerProvider, set_logger_provider
     from opentelemetry.metrics import NoOpMeterProvider
     from opentelemetry.trace import NoOpTracerProvider
 

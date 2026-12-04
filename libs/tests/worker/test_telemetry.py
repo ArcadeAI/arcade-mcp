@@ -1,4 +1,8 @@
+import importlib.util
 import logging
+import subprocess
+import sys
+import textwrap
 from io import StringIO
 from unittest.mock import MagicMock, patch
 
@@ -6,15 +10,24 @@ import pytest
 from arcade_serve.fastapi import telemetry
 from arcade_serve.fastapi.telemetry import OTELHandler, ShutdownError
 from fastapi import FastAPI
-from opentelemetry._logs import set_logger_provider
 from opentelemetry.instrumentation.logging import LoggingInstrumentor
 from opentelemetry.instrumentation.logging.handler import LoggingHandler
-from opentelemetry.sdk import _logs as sdk_logs
-from opentelemetry.sdk._logs import LoggerProvider
-from opentelemetry.sdk._logs.export import InMemoryLogRecordExporter
 from opentelemetry.sdk.metrics.export import ConsoleMetricExporter
 from opentelemetry.sdk.trace.export.in_memory_span_exporter import InMemorySpanExporter
 from opentelemetry.util._once import Once
+
+# opentelemetry 1.46 made the logs modules public and deprecated the underscore paths.
+try:
+    from opentelemetry import logs as api_logs
+    from opentelemetry.sdk import logs as sdk_logs
+    from opentelemetry.sdk.logs.export import InMemoryLogRecordExporter
+except ImportError:
+    from opentelemetry import _logs as api_logs  # type: ignore[no-redef]
+    from opentelemetry.sdk import _logs as sdk_logs  # type: ignore[no-redef]
+    from opentelemetry.sdk._logs.export import InMemoryLogRecordExporter
+
+set_logger_provider = api_logs.set_logger_provider
+LoggerProvider = sdk_logs.LoggerProvider
 
 
 @pytest.fixture
@@ -280,3 +293,28 @@ def test_shutdown_detaches_the_log_handler(app, root_logger, log_exporter):
     handler.shutdown()
 
     assert _otel_log_handlers(root_logger) == []
+
+
+@pytest.mark.skipif(
+    importlib.util.find_spec("opentelemetry.logs") is None,
+    reason="this opentelemetry-api predates the public logs modules",
+)
+def test_import_does_not_use_deprecated_logs_modules():
+    # Deprecated modules warn once, on first import, so the check needs a fresh interpreter.
+    script = textwrap.dedent(
+        """
+        import warnings
+
+        with warnings.catch_warnings(record=True) as caught:
+            warnings.simplefilter("always", DeprecationWarning)
+            from arcade_serve.fastapi import telemetry
+
+        for warning in caught:
+            if warning.filename == telemetry.__file__:
+                print(f"{warning.filename}:{warning.lineno}: {warning.message}")
+        """
+    )
+    result = subprocess.run(
+        [sys.executable, "-c", script], capture_output=True, text=True, check=True
+    )
+    assert result.stdout == ""
