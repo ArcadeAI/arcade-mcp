@@ -18,7 +18,16 @@ from arcade_tdk.errors import (
     RetryableToolError,
     ToolExecutionError,
 )
-from pydantic import AliasChoices, BaseModel, ConfigDict, Field, field_validator
+from pydantic import (
+    AliasChoices,
+    BaseModel,
+    ConfigDict,
+    Field,
+    PlainSerializer,
+    computed_field,
+    field_serializer,
+    field_validator,
+)
 from typing_extensions import TypedDict
 
 
@@ -514,12 +523,89 @@ def weird_default_tool() -> Annotated[WeirdDefaultRecord, "A record with an odd 
     return {"ssn": SECRET_SSN}  # type: ignore[return-value]
 
 
+class RetryOnLookupRecord(BaseModel):
+    ssn: str
+
+    @field_validator("ssn")
+    @classmethod
+    def look_up(cls, value: str) -> str:
+        raise RetryableToolError(
+            "Record not found", "lookup missed", "Ask the user for the record number", 500
+        )
+
+
+@tool
+def output_validator_retry_tool() -> Annotated[RetryOnLookupRecord, "A looked-up record"]:
+    """Return a record whose output validator raises a retryable tool error."""
+    return {"ssn": SECRET_SSN}  # type: ignore[return-value]
+
+
+class KeyedSerializerRecord(BaseModel):
+    ssn: str
+
+    @field_serializer("ssn")
+    def mask(self, value: str) -> str:
+        # Raises KeyError, whose text is the value itself.
+        return {"known": "ok"}[value]
+
+
+@tool
+def output_serializer_key_error_tool() -> Annotated[KeyedSerializerRecord, "A masked record"]:
+    """Return a record whose field serializer raises KeyError."""
+    return {"ssn": SECRET_SSN}  # type: ignore[return-value]
+
+
+class ComputedRecord(BaseModel):
+    ssn: str
+
+    @computed_field  # type: ignore[prop-decorator]
+    @property
+    def ssn_digits(self) -> int:
+        return int(self.ssn)
+
+
+@tool
+def output_computed_field_error_tool() -> Annotated[ComputedRecord, "A computed record"]:
+    """Return a record whose computed field raises ValueError naming the value."""
+    return {"ssn": SECRET_SSN}  # type: ignore[return-value]
+
+
+class PlainSerializerRecord(BaseModel):
+    ssn: Annotated[str, PlainSerializer(lambda value: int(value))]
+
+
+@tool
+def output_plain_serializer_error_tool() -> Annotated[PlainSerializerRecord, "A record"]:
+    """Return a record whose plain serializer raises ValueError naming the value."""
+    return {"ssn": SECRET_SSN}  # type: ignore[return-value]
+
+
+class RetryOnSerializeRecord(BaseModel):
+    ssn: str
+
+    @computed_field  # type: ignore[prop-decorator]
+    @property
+    def ssn_digits(self) -> int:
+        raise RetryableToolError("Record not ready", "still loading", "Try again in a moment", 500)
+
+
+@tool
+def output_serializer_retry_tool() -> Annotated[RetryOnSerializeRecord, "A record"]:
+    """Return a record whose computed field raises a retryable tool error."""
+    return {"ssn": SECRET_SSN}  # type: ignore[return-value]
+
+
 for leak_tool in (
     customer_passthrough_tool,
     scores_by_name_tool,
     aliased_record_tool,
     output_validator_key_error_tool,
     weird_default_tool,
+    output_validator_retry_tool,
+    output_serializer_key_error_tool,
+    output_computed_field_error_tool,
+    output_plain_serializer_error_tool,
+    output_serializer_retry_tool,
 ):
     catalog.add_tool(leak_tool, "LeakToolkit")
 
@@ -634,3 +720,51 @@ def test_declared_names_include_dataclass_fields():
     names = executor_module._declared_names(_ModelWithDataclass)
 
     assert {"items", "item_code"} <= names
+
+
+@pytest.mark.asyncio
+async def test_output_validator_tool_error_passes_through():
+    """A tool error raised by an output validator keeps its kind and the author's
+    guidance, the same as when it is raised from the tool body."""
+    output = await _run_tool(output_validator_retry_tool)
+
+    assert output.error is not None
+    assert output.error.kind == ErrorKind.TOOL_RUNTIME_RETRY
+    assert output.error.can_retry is True
+    assert "Record not found" in output.error.message
+    assert "lookup missed" in (output.error.developer_message or "")
+    assert output.error.additional_prompt_content == "Ask the user for the record number"
+    assert output.error.retry_after_ms == 500
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("func", "exception_type"),
+    [
+        (output_serializer_key_error_tool, "PydanticSerializationError"),
+        (output_computed_field_error_tool, "ValueError"),
+        (output_plain_serializer_error_tool, "PydanticSerializationError"),
+    ],
+)
+async def test_output_serializer_exception_does_not_leak_output_values(func, exception_type):
+    """Output that passes validation can still fail while it is serialized, and
+    the serializer's error text (a KeyError's key, int()'s literal) is the value.
+    It is reported by its type only, as a validator's is."""
+    output = await _run_tool(func)
+
+    assert output.error is not None
+    assert output.error.kind == ErrorKind.TOOL_RUNTIME_BAD_OUTPUT_VALUE
+    _assert_absent(output, SECRET_SSN)
+    assert f"Output serializer raised {exception_type}" in output.error.developer_message
+    assert output.error.stacktrace is None
+
+
+@pytest.mark.asyncio
+async def test_output_serializer_tool_error_passes_through():
+    """A tool error raised while serializing output keeps its kind and guidance."""
+    output = await _run_tool(output_serializer_retry_tool)
+
+    assert output.error is not None
+    assert output.error.kind == ErrorKind.TOOL_RUNTIME_RETRY
+    assert "Record not ready" in output.error.message
+    assert output.error.additional_prompt_content == "Try again in a moment"

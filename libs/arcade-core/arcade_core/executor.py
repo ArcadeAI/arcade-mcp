@@ -109,7 +109,17 @@ class ToolExecutor:
         """
         Build the success output; a ToolResult's content adds the MCP result as `external`.
         """
-        tool_output = output_factory.success(data=output, logs=logs)
+        try:
+            tool_output = output_factory.success(data=output, logs=logs)
+        except ToolRuntimeError:
+            raise
+        except Exception as e:
+            # Output that passed validation can still fail in a serializer or
+            # computed field, whose message and traceback may hold the value.
+            raise ToolOutputError(
+                message="Failed to serialize tool output",
+                developer_message=f"Output serializer raised {type(e).__name__}",
+            ) from None
         if content:
             tool_output.external = ToolExecutor._mcp_result(content, tool_output.value)
         return tool_output
