@@ -34,6 +34,11 @@ from arcade_mcp_server.types import (
 logger = logging.getLogger(__name__)
 
 
+def _now() -> float:
+    """Clock used to measure session idle time."""
+    return anyio.current_time()
+
+
 def _create_transport_error_response(
     status_code: int,
     message: str,
@@ -252,6 +257,9 @@ class HTTPSessionManager:
         event_store: Optional[EventStore] = None,
         json_response: bool = False,
         stateless: bool = False,
+        max_sessions: int | None = None,
+        session_timeout_seconds: float | None = None,
+        cleanup_interval_seconds: float = 10,
     ):
         """Initialize HTTP session manager.
 
@@ -260,15 +268,27 @@ class HTTPSessionManager:
             event_store: Optional event store for resumability
             json_response: Whether to use JSON responses instead of SSE
             stateless: If True, creates fresh transport for each request
+            max_sessions: Most stateful sessions open at once. An ``initialize``
+                past the cap gets 503. None means no cap.
+            session_timeout_seconds: Close a stateful session after this long with
+                no request in flight. None means sessions never expire.
+            cleanup_interval_seconds: How often to look for idle sessions.
         """
         self.server = server
         self.event_store = event_store
         self.json_response = json_response
         self.stateless = stateless
+        self.max_sessions = max_sessions
+        self.session_timeout_seconds = session_timeout_seconds
+        self.cleanup_interval_seconds = cleanup_interval_seconds
 
         # Session tracking (only used if not stateless)
         self._session_creation_lock = anyio.Lock()
         self._server_instances: dict[str, HTTPStreamableTransport] = {}
+        # When each session last finished a request, and how many it has open.
+        # A session with an open request (e.g. a GET stream) is never idle.
+        self._last_activity: dict[str, float] = {}
+        self._active_requests: dict[str, int] = {}
 
         # Task group will be set during lifespan
         self._task_group: Optional[anyio.abc.TaskGroup] = None
@@ -296,6 +316,8 @@ class HTTPSessionManager:
 
         async with anyio.create_task_group() as tg:
             self._task_group = tg
+            if self.session_timeout_seconds is not None and not self.stateless:
+                tg.start_soon(self._run_idle_session_cleanup)
             logger.info("HTTP session manager started")
             try:
                 yield
@@ -304,6 +326,66 @@ class HTTPSessionManager:
                 tg.cancel_scope.cancel()
                 self._task_group = None
                 self._server_instances.clear()
+                self._last_activity.clear()
+                self._active_requests.clear()
+
+    async def _run_idle_session_cleanup(self) -> None:
+        """Close idle sessions every ``cleanup_interval_seconds`` until shutdown."""
+        while True:
+            await anyio.sleep(self.cleanup_interval_seconds)
+            try:
+                await self._close_idle_sessions()
+            except Exception:
+                logger.exception("Idle session cleanup failed")
+
+    async def _close_idle_sessions(self) -> None:
+        """Close every session idle for longer than ``session_timeout_seconds``."""
+        if self.session_timeout_seconds is None:
+            return
+        for session_id in list(self._last_activity):
+            # Check each session right before closing it, not from a snapshot:
+            # terminate() yields, and meanwhile a session can start a request or
+            # finish one (refreshing its timer). No await between check and forget.
+            if not self._is_idle(session_id):
+                continue
+            transport = self._server_instances.get(session_id)
+            self._forget_session(session_id)
+            if transport is not None:
+                logger.info(f"Closing idle session {session_id}")
+                with anyio.CancelScope(shield=True):
+                    await transport.terminate()
+
+    def _is_idle(self, session_id: str) -> bool:
+        last_activity = self._last_activity.get(session_id)
+        if last_activity is None or self.session_timeout_seconds is None:
+            return False
+        if self._active_requests.get(session_id):
+            return False
+        return last_activity < _now() - self.session_timeout_seconds
+
+    def _forget_session(self, session_id: str) -> None:
+        self._server_instances.pop(session_id, None)
+        self._last_activity.pop(session_id, None)
+        self._active_requests.pop(session_id, None)
+
+    async def _handle_session_request(
+        self,
+        session_id: str,
+        transport: HTTPStreamableTransport,
+        scope: Scope,
+        receive: Receive,
+        send: Send,
+    ) -> None:
+        """Pass a request to a session's transport, tracking it for idle expiry."""
+        tracked = self._server_instances.get(session_id) is transport
+        if tracked:
+            self._active_requests[session_id] = self._active_requests.get(session_id, 0) + 1
+        try:
+            await transport.handle_request(scope, receive, send)
+        finally:
+            if tracked and self._server_instances.get(session_id) is transport:
+                self._active_requests[session_id] -= 1
+                self._last_activity[session_id] = _now()
 
     async def handle_request(
         self,
@@ -571,13 +653,38 @@ class HTTPSessionManager:
         if request_mcp_session_id and request_mcp_session_id in self._server_instances:
             transport = self._server_instances[request_mcp_session_id]
             logger.debug("Session already exists, handling request directly")
-            await transport.handle_request(scope, inner_receive, send)
+            await self._handle_session_request(
+                request_mcp_session_id, transport, scope, inner_receive, send
+            )
             return
 
         if request_mcp_session_id is None:
+            # Only initialize starts a session. Anything else without a session
+            # id is rejected here, before a transport is created for it.
+            if not is_initialize:
+                response = _create_transport_error_response(
+                    HTTPStatus.BAD_REQUEST, "Bad Request: Missing session ID"
+                )
+                await response(scope, receive, send)
+                return
+
             # New session case
             logger.debug("Creating new transport")
             async with self._session_creation_lock:
+                if (
+                    self.max_sessions is not None
+                    and len(self._server_instances) >= self.max_sessions
+                ):
+                    logger.warning(
+                        f"Rejecting new session: {self.max_sessions} sessions already open"
+                    )
+                    response = _create_transport_error_response(
+                        HTTPStatus.SERVICE_UNAVAILABLE,
+                        "Service Unavailable: Too many open sessions",
+                    )
+                    await response(scope, receive, send)
+                    return
+
                 new_session_id = uuid4().hex
                 http_transport = HTTPStreamableTransport(
                     mcp_session_id=new_session_id,
@@ -588,6 +695,7 @@ class HTTPSessionManager:
                 if http_transport.mcp_session_id is None:
                     raise RuntimeError("MCP session ID not set")
                 self._server_instances[http_transport.mcp_session_id] = http_transport
+                self._last_activity[http_transport.mcp_session_id] = _now()
                 logger.info(f"Created new transport with session ID: {new_session_id}")
 
                 # Define the server runner
@@ -620,28 +728,25 @@ class HTTPSessionManager:
                                 exc_info=True,
                             )
                         finally:
-                            # Clean up on crash
-                            if (
-                                http_transport.mcp_session_id
-                                and http_transport.mcp_session_id in self._server_instances
-                                and not http_transport.is_terminated
-                            ):
-                                logger.info(
-                                    f"Cleaning up crashed session {http_transport.mcp_session_id}"
-                                )
-                                del self._server_instances[http_transport.mcp_session_id]
+                            # The session ended (DELETE, crash, or idle expiry):
+                            # drop it so it stops holding memory.
+                            if self._server_instances.get(new_session_id) is http_transport:
+                                logger.info(f"Removing ended session {new_session_id}")
+                                self._forget_session(new_session_id)
 
                 if self._task_group is None:
                     raise RuntimeError("Task group not initialized")
                 await self._task_group.start(run_server)
 
-                # Handle the HTTP request (replay body so inner Request() can
-                # read it on ASGI hosts that do not buffer receive()).
-                await http_transport.handle_request(scope, inner_receive, send)
+            # Handle the HTTP request (replay body so inner Request() can
+            # read it on ASGI hosts that do not buffer receive()).
+            await self._handle_session_request(
+                new_session_id, http_transport, scope, inner_receive, send
+            )
         else:
-            # Invalid session ID
-            response = Response(
-                "Bad Request: No valid session ID provided",
-                status_code=HTTPStatus.BAD_REQUEST,
+            # Unknown, expired, or deleted session. 404 tells the client to
+            # start a new session (MCP spec, Session Management).
+            response = _create_transport_error_response(
+                HTTPStatus.NOT_FOUND, "Not Found: Invalid or expired session ID"
             )
             await response(scope, receive, send)
