@@ -283,6 +283,38 @@ def test_tool_entry_does_not_reach_a_toolkit_that_shares_its_prefix(monkeypatch,
     assert _cataloged(catalog) == remaining
 
 
+def test_tool_entry_with_underscores_does_not_reach_a_tool_on_a_shorter_toolkit(monkeypatch):
+    """admin_tools_DeleteAll also reads as admin + tools_DeleteAll. That tail is not how
+    Admin's ToolsDeleteAll is spelled, so only AdminTools.DeleteAll is disabled."""
+
+    @tool
+    def tools_delete_all() -> str:
+        """Delete every tool."""
+        return "deleted"
+
+    monkeypatch.setenv("ARCADE_DISABLED_TOOLS", "admin_tools_DeleteAll")
+    catalog = ToolCatalog()
+    catalog.add_tool(tools_delete_all, "Admin")
+    catalog.add_tool(delete_all, "AdminTools")
+
+    assert _cataloged(catalog) == {"Admin.ToolsDeleteAll"}
+
+
+@pytest.mark.parametrize("tool_name", ["list.issues", "issues/list"])
+def test_tool_entry_matches_a_decorator_name_with_other_characters(monkeypatch, tool_name):
+    @tool(name=tool_name)
+    def list_issues() -> str:
+        """List issues."""
+        return "issues"
+
+    monkeypatch.setenv("ARCADE_DISABLED_TOOLS", f'"GitHub.{tool_name}"')
+    catalog = ToolCatalog()
+    catalog.add_tool(list_issues, "GitHub")
+    catalog.add_tool(send_email, "GitHub")
+
+    assert _cataloged(catalog) == {"GitHub.SendEmail"}
+
+
 @pytest.mark.parametrize(
     ("value", "remaining"),
     [
@@ -397,7 +429,6 @@ class TestMalformedEntriesWarn:
         [
             ("ARCADE_DISABLED_TOOLS", "Admin"),
             ("ARCADE_DISABLED_TOOLS", "Admin:DeleteAll"),
-            ("ARCADE_DISABLED_TOOLS", "Admin.Delete/All"),
             ("ARCADE_DISABLED_TOOLKITS", "Admin/Tools"),
             ("ARCADE_DISABLED_TOOLKITS", "Admin.DeleteAll"),
         ],

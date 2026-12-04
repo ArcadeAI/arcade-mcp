@@ -184,8 +184,7 @@ class MaterializedTool(BaseModel):
 _DISABLED_TOOLS_ENV = "ARCADE_DISABLED_TOOLS"
 _DISABLED_TOOLKITS_ENV = "ARCADE_DISABLED_TOOLKITS"
 
-# One toolkit or tool name: Python identifier characters (a tool name comes from
-# a function name) plus "-", which package names allow.
+# A toolkit name: Python identifier characters plus "-", which package names allow.
 _NAME_PART = r"[\w-]+"
 
 # What may separate the entries of a disable list. Whitespace covers a YAML block that
@@ -247,41 +246,33 @@ def _toolkit_name_keys(name: str) -> set[str]:
     return keys
 
 
-def _tool_name_key(name: str) -> str:
-    """The key a tool name matches on: the catalog spelling, lower-cased.
-
-    The catalog names a tool ``snake_to_pascal_case`` of its function name, so
-    ``export_v2``, ``Export_V2`` and ``ExportV2`` all name the tool ``ExportV2``.
-    """
-    return snake_to_pascal_case(name).lower()
-
-
 @dataclass(frozen=True)
 class _ToolEntryReading:
     """One way to read a disabled-tool entry as a toolkit and a tool."""
 
     toolkit_keys: frozenset[str]
-    tool: str  # a _tool_name_key
+    tool: str  # the tool part as written, lower-cased
 
 
 def _read_tool_entry(entry: str) -> list[_ToolEntryReading]:
     """Every (toolkit, tool) reading of an entry: one per separator it contains.
 
     ``admin_tools_DeleteAll`` reads as ``admin`` + ``tools_DeleteAll`` and as
-    ``admin_tools`` + ``DeleteAll``. A reading whose toolkit or tool part is not a
-    plain name (``admin`` + ``tools.DeleteAll``) cannot name a real tool, so it is
-    dropped. An entry with no readings left matches nothing.
+    ``admin_tools`` + ``DeleteAll``. The tool part is kept as written, because a tool
+    named with ``@tool(name=...)`` can contain any character. A reading whose toolkit
+    part is not a plain name, or whose tool part is empty, is dropped. An entry with no
+    readings left matches nothing.
     """
     readings = []
     for sep in dict.fromkeys(_tool_name_separators()):
         at = entry.find(sep)
         while at != -1:
             toolkit, tool = entry[:at], entry[at + len(sep) :]
-            if re.fullmatch(_NAME_PART, toolkit) and re.fullmatch(_NAME_PART, tool):
+            if re.fullmatch(_NAME_PART, toolkit) and tool:
                 readings.append(
                     _ToolEntryReading(
                         toolkit_keys=frozenset(_toolkit_name_keys(toolkit)),
-                        tool=_tool_name_key(tool),
+                        tool=tool.lower(),
                     )
                 )
             at = entry.find(sep, at + 1)
@@ -399,13 +390,17 @@ class ToolCatalog(BaseModel):
                 f"disables nothing.{hint}",
             )
 
-    def _is_tool_disabled(self, toolkit_names: set[str], tool_name: str) -> bool:
-        """Whether an ARCADE_DISABLED_TOOLS entry names this tool. Records the match."""
-        tool = _tool_name_key(tool_name)
+    def _is_tool_disabled(self, toolkit_names: set[str], tool_names: set[str]) -> bool:
+        """Whether an ARCADE_DISABLED_TOOLS entry names this tool. Records the match.
+
+        ``tool_names`` are the tool's spellings: its catalog name, its function name and
+        the decorator's ``name`` when one was given.
+        """
+        tools = {name.lower() for name in tool_names}
         matched = {
             key
             for key, readings in self._disabled_tool_readings.items()
-            if any(r.tool == tool and r.toolkit_keys & toolkit_names for r in readings)
+            if any(r.tool in tools and r.toolkit_keys & toolkit_names for r in readings)
         }
         self._disabled_tools.matched |= matched
         return bool(matched)
@@ -503,7 +498,11 @@ class ToolCatalog(BaseModel):
         # Check both before returning, so each entry that applies is recorded as matched.
         tool_disabled = self._is_tool_disabled(
             _toolkit_name_keys(toolkit_name) | _toolkit_name_keys(definition.toolkit.name),
-            definition.name,
+            {
+                definition.name,
+                tool_func.__name__,
+                getattr(tool_func, "__tool_name__", tool_func.__name__),
+            },
         )
         toolkit_disabled = self._is_toolkit_disabled(toolkit_name)
 
