@@ -113,9 +113,13 @@ async def create_lifespan(
         **kwargs,
     )
 
+    transport_settings = mcp_settings.transport
     session_manager = HTTPSessionManager(
         server=mcp_server,
         json_response=True,
+        max_sessions=transport_settings.max_sessions,
+        session_timeout_seconds=transport_settings.session_timeout_seconds,
+        cleanup_interval_seconds=transport_settings.cleanup_interval_seconds,
     )
 
     await mcp_server.start()
