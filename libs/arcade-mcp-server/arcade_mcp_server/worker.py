@@ -200,7 +200,9 @@ def create_arcade_mcp(
         docs_url="/docs" if not mcp_settings.arcade.auth_disabled else None,
         redoc_url="/redoc" if not mcp_settings.arcade.auth_disabled else None,
         lifespan=lifespan,
-        telemetry={"auto_configure": False},
+        # FastAPI's native request logs call the OpenTelemetry logs API with positional
+        # arguments that opentelemetry-api 1.46 rejects, failing every request.
+        telemetry={"auto_configure": False, "logs": False},
     )
     otel_handler.instrument_app(app)
 

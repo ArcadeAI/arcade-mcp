@@ -145,3 +145,46 @@ class TestFactoryResourceCountLog:
         finally:
             with contextlib.suppress(ValueError):
                 logger.remove(handler_id)
+
+
+class TestWorkerAppServesRequests:
+    """FastAPI's native request logging must not break the worker app.
+
+    It calls the OpenTelemetry logs API with arguments that opentelemetry-api
+    1.46 no longer accepts, which turns every request into a 500 whenever a
+    logger provider is present (and with any provider at all from 1.46 on).
+    """
+
+    @pytest.mark.parametrize("configure_sdk_logger_provider", [False, True])
+    def test_worker_health_returns_200(self, monkeypatch, configure_sdk_logger_provider):
+        from typing import Annotated
+
+        from arcade_core.catalog import ToolCatalog
+        from arcade_mcp_server.settings import MCPSettings
+        from arcade_mcp_server.worker import create_arcade_mcp
+        from arcade_tdk import ToolContext, tool
+        from fastapi.testclient import TestClient
+        from opentelemetry import logs
+        from opentelemetry.sdk.logs import LoggerProvider
+
+        if configure_sdk_logger_provider:
+            monkeypatch.setattr(logs._internal, "_LOGGER_PROVIDER", LoggerProvider())
+        else:
+            monkeypatch.setattr(logs._internal, "_LOGGER_PROVIDER", None)
+        monkeypatch.setenv("ARCADE_WORKER_SECRET", "test-secret")
+        monkeypatch.setenv("MCP_SERVER_NAME", "health_check")
+        monkeypatch.setenv("MCP_SERVER_VERSION", "0.1.0")
+
+        @tool()
+        def a_tool(context: ToolContext, x: Annotated[int, "x"]) -> Annotated[str, "out"]:
+            """A fixture tool, so the factory gets past its zero-tools guard."""
+            return str(x)
+
+        catalog = ToolCatalog()
+        catalog.add_tool(a_tool, "fixture_kit")
+        app = create_arcade_mcp(catalog, mcp_settings=MCPSettings.from_env())
+
+        with TestClient(app) as client:
+            response = client.get("/worker/health")
+
+        assert response.status_code == 200
