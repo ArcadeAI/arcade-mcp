@@ -1,7 +1,9 @@
 from datetime import datetime, timezone
 from unittest.mock import Mock, patch
 
+import pytest
 from arcade_core.errors import UpstreamError, UpstreamRateLimitError
+from arcade_tdk.providers.microsoft import error_adapter as ms_adapter
 from arcade_tdk.providers.microsoft.error_adapter import MicrosoftGraphErrorAdapter
 
 
@@ -262,7 +264,8 @@ class TestMicrosoftGraphErrorAdapter:
         assert result.status_code == 404
         assert result.message == (
             "Microsoft refused the request. Check the arguments; "
-            "if they are right, this account may not have access to the item."
+            "if they are right, this account may not have access to the item. "
+            "Microsoft's error message: The resource could not be found"
         )
         assert result.developer_message == (
             "Microsoft Graph error code: itemNotFound. Message: The resource could not be found"
@@ -400,7 +403,8 @@ class TestMicrosoftGraphErrorAdapter:
         assert isinstance(result, UpstreamError)
         assert result.status_code == 401
         assert result.message == (
-            "Microsoft rejected this account's authorization. Re-authorize and retry."
+            "Microsoft rejected this account's authorization. Re-authorize and retry. "
+            "Microsoft's error message: Unauthorized"
         )
         assert "Unauthorized" in result.developer_message
 
@@ -494,7 +498,8 @@ class TestMicrosoftGraphErrorAdapter:
         assert result.status_code == 403
         assert result.message == (
             "Microsoft refused the request. Check the arguments; "
-            "if they are right, this account may not have access to the item."
+            "if they are right, this account may not have access to the item. "
+            "Microsoft's error message: Forbidden"
         )
         assert "Forbidden" in result.developer_message
 
@@ -724,8 +729,90 @@ class TestMicrosoftGraphErrorAdapter:
         assert result.status_code == 400
         assert result.message == (
             "Microsoft refused the request. Check the arguments; "
-            "if they are right, this account may not have access to the item."
+            "if they are right, this account may not have access to the item. "
+            "Microsoft's error message: Invalid request syntax"
         )
         assert "Invalid request syntax" in result.developer_message
         assert "Microsoft Graph error code: BadRequest" in result.developer_message
         assert "Inner error:" in result.developer_message
+
+
+class TestMicrosoftGraphAgentMessage:
+    """The agent reads `message`: Graph's text follows the fixed message only for a 4xx."""
+
+    def setup_method(self):
+        self.adapter = MicrosoftGraphErrorAdapter()
+
+    def _api_error(self, status_code, message, code="SomeCode"):
+        error = Mock()
+        error.response = Mock()
+        error.response.status_code = status_code
+        error.response.url = None
+        error.response.headers = {}
+        error.error = Mock()
+        error.error.message = message
+        error.error.code = code
+        error.error.inner_error = None
+        return error
+
+    @pytest.mark.parametrize(
+        ("status_code", "message_name"),
+        [
+            (400, "REFUSED_MESSAGE"),
+            (401, "UNAUTHORIZED_MESSAGE"),
+            (403, "REFUSED_MESSAGE"),
+            (404, "REFUSED_MESSAGE"),
+            (409, "REFUSED_MESSAGE"),
+            (422, "REFUSED_MESSAGE"),
+        ],
+    )
+    def test_client_error_labels_graph_text_after_the_fixed_message(
+        self, status_code, message_name
+    ):
+        graph_text = "Invalid filter clause: 'subject eq foo' is not supported."
+        result = self.adapter._map_api_error(self._api_error(status_code, graph_text))
+
+        assert result.message == (
+            f"{getattr(ms_adapter, message_name)} Microsoft's error message: {graph_text}"
+        )
+        assert graph_text in result.developer_message
+
+    @pytest.mark.parametrize(
+        ("status_code", "code", "message_name"),
+        [
+            (429, "tooManyRequests", "RATE_LIMITED_MESSAGE"),
+            (503, "TooManyRequests", "RATE_LIMITED_MESSAGE"),
+            (500, "generalException", "SERVER_ERROR_MESSAGE"),
+            (503, "serviceNotAvailable", "SERVER_ERROR_MESSAGE"),
+            (507, "insufficientStorage", "SERVER_ERROR_MESSAGE"),
+        ],
+    )
+    def test_server_and_rate_limit_errors_keep_the_fixed_message_only(
+        self, status_code, code, message_name
+    ):
+        graph_text = "Backend db.internal.example timed out"
+        result = self.adapter._map_api_error(self._api_error(status_code, graph_text, code))
+
+        assert result.message == getattr(ms_adapter, message_name)
+        assert graph_text in result.developer_message
+
+    @pytest.mark.parametrize("graph_text", [None, "", "   "])
+    def test_client_error_without_graph_text_gets_the_fixed_message_only(self, graph_text):
+        result = self.adapter._map_api_error(self._api_error(400, graph_text))
+
+        assert result.message == ms_adapter.REFUSED_MESSAGE
+
+    def test_client_error_without_a_parsed_error_body_gets_the_fixed_message_only(self):
+        error = self._api_error(400, "unused")
+        error.error = None
+
+        result = self.adapter._map_api_error(error)
+
+        assert result.message == ms_adapter.REFUSED_MESSAGE
+
+    def test_graph_text_is_stripped_before_it_is_labeled(self):
+        result = self.adapter._map_api_error(self._api_error(404, "  Item not found.\n"))
+
+        assert result.message == (
+            f"{ms_adapter.REFUSED_MESSAGE} Microsoft's error message: Item not found."
+        )
