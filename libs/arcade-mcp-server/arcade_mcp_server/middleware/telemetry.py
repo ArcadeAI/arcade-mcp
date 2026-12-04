@@ -160,6 +160,10 @@ def _attrs_to_kv(attrs: dict[str, Any] | None) -> list[dict[str, Any]]:
     return out
 
 
+def _is_request_identity_key(key: str) -> bool:
+    return key.startswith(("mcp.", "gen_ai.")) or key == "tool_error_kind"
+
+
 def _select_attributes(
     attrs: Mapping[str, Any] | None, allowed: AbstractSet[str] | None
 ) -> dict[str, Any]:
@@ -176,6 +180,7 @@ def spans_to_otlp_json(
     *,
     allowed_attributes: AbstractSet[str] | None = None,
     pinned_attributes: Mapping[int, Mapping[str, Any]] | None = None,
+    pinned_names: Mapping[int, str] | None = None,
     allowed_event_names: AbstractSet[str] | None = None,
 ) -> dict[str, Any]:
     """Convert ReadableSpan objects to OTLP JSON (ExportTraceServiceRequest).
@@ -190,7 +195,10 @@ def spans_to_otlp_json(
             this set are serialized. ``None`` serializes every attribute.
         pinned_attributes: Per span id, attributes to emit with exactly these
             values, regardless of ``allowed_attributes`` and of what other code
-            later wrote to the span under the same keys.
+            later wrote to the span under the same keys. On these spans,
+            ``mcp.*``, ``gen_ai.*`` and ``tool_error_kind`` keys come only from
+            here, even when ``allowed_attributes`` names them.
+        pinned_names: Per span id, the name to emit instead of the span's own.
         allowed_event_names: When given, only events with these names are
             serialized. ``None`` serializes every event.
     """
@@ -201,11 +209,12 @@ def spans_to_otlp_json(
             continue
         attrs = _select_attributes(span.attributes, allowed_attributes)
         if pinned_attributes and ctx.span_id in pinned_attributes:
+            attrs = {k: v for k, v in attrs.items() if not _is_request_identity_key(k)}
             attrs.update(pinned_attributes[ctx.span_id])
         rec: dict[str, Any] = {
             "traceId": format(ctx.trace_id, "032x"),
             "spanId": format(ctx.span_id, "016x"),
-            "name": span.name,
+            "name": (pinned_names or {}).get(ctx.span_id, span.name),
             "kind": _SPAN_KIND_MAP.get(span.kind, 0),
             "startTimeUnixNano": _ns(span.start_time),
             "endTimeUnixNano": _ns(span.end_time),
@@ -267,7 +276,9 @@ class TelemetryPassbackMiddleware(Middleware):
       arguments and result text (the same data the client sent and received)
       and ``tool_error_kind`` (taken from the result's
       ``_meta.arcade.errorKind``) are values this middleware sets itself.
-      Values other code writes under those keys are ignored.
+      Any ``mcp.*`` / ``gen_ai.*`` / ``tool_error_kind`` key it did not set is
+      omitted, even when ``extra_allowed_attributes`` names it, and the span
+      keeps the name this middleware gave it.
     * On every span, other attributes (span and event) are returned only when
       their key is in :data:`DEFAULT_PASSBACK_ATTRIBUTES` (``error.type``,
       ``exception.type``) or ``extra_allowed_attributes``. ``mcp.*`` and
@@ -383,6 +394,7 @@ class TelemetryPassbackMiddleware(Middleware):
         collected: list[ReadableSpan],
         detailed: bool,
         root_span_id: int,
+        root_span_name: str,
         own_attributes: Mapping[str, Any],
     ) -> Any:
         if detailed and self._allow_detailed:
@@ -403,6 +415,7 @@ class TelemetryPassbackMiddleware(Middleware):
                     self._service_name,
                     allowed_attributes=self._allowed_attributes,
                     pinned_attributes={root_span_id: own_attributes},
+                    pinned_names={root_span_id: root_span_name},
                     allowed_event_names=self._allowed_event_names,
                 ).get("resourceSpans", []),
                 "truncated": dropped > 0,
@@ -501,6 +514,7 @@ class TelemetryPassbackMiddleware(Middleware):
             collected,
             otel.get("detailed") is True,
             root_span_id,
+            span_name,
             own_attributes,
         )
 

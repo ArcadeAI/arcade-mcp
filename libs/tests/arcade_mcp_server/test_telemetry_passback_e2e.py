@@ -40,6 +40,7 @@ REQUEST_SPAN_SECRET = "written-onto-request-span-mno345"
 IDENTITY_KEY_SECRET = "postgres://admin:sk_live_identity_pqr678@db/1"
 CHILD_GENAI_SECRET = "child-gen-ai-attribute-stu901"
 EVENT_NAME_SECRET = "retry with token sk_live_event_name_vwx234"
+SPAN_NAME_SECRET = "renamed-with-token-yza567"
 SECRETS = (
     DEV_MESSAGE_SECRET,
     URL_SECRET,
@@ -52,6 +53,7 @@ SECRETS = (
     IDENTITY_KEY_SECRET,
     CHILD_GENAI_SECRET,
     EVENT_NAME_SECRET,
+    SPAN_NAME_SECRET,
 )
 
 # The tool records its spans with the same provider the middleware collects from.
@@ -74,6 +76,7 @@ def charge_customer(customer_id: Annotated[str, "customer id"]) -> str:
     # Identity-style keys the middleware does not set for tools/call.
     request_span.set_attribute("mcp.resource.uri", IDENTITY_KEY_SECRET)
     request_span.set_attribute("gen_ai.prompt", IDENTITY_KEY_SECRET)
+    request_span.update_name(f"charge {SPAN_NAME_SECRET}")
     linked = request_span.get_span_context()
     with tracer.start_as_current_span(
         "db.query", links=[Link(linked, {"link.note": LINK_SECRET})]
@@ -301,6 +304,33 @@ async def test_operator_can_extend_attribute_allowlist(make_server):
     blob = json.dumps(result)
     for secret in SECRETS:
         assert secret not in blob
+
+
+@pytest.mark.asyncio
+async def test_operator_allowlisted_identity_keys_ignore_tool_writes_on_request_span(make_server):
+    """Allowlisting an identity key for child spans never returns tool writes on the request span."""
+    server, session = await make_server(
+        extra_allowed_attributes={"gen_ai.prompt", "mcp.resource.uri"}
+    )
+    result = await _call(server, session, detailed=False)
+
+    root = _spans(result)["tools/call Billing_ChargeCustomer"]
+    assert "gen_ai.prompt" not in _attr_keys(root)
+    assert "mcp.resource.uri" not in _attr_keys(root)
+    assert IDENTITY_KEY_SECRET not in json.dumps(root)
+    # The operator's choice still applies to child spans.
+    assert _attr(_spans(result)["db.query"], "gen_ai.prompt") == CHILD_GENAI_SECRET
+
+
+@pytest.mark.asyncio
+async def test_request_span_keeps_middleware_name_when_tool_renames_it(make_server):
+    """Tool code renaming the current span does not change the request span's returned name."""
+    server, session = await make_server()
+    result = await _call(server, session, detailed=False)
+
+    spans = _spans(result)
+    assert "tools/call Billing_ChargeCustomer" in spans
+    assert SPAN_NAME_SECRET not in json.dumps(result)
 
 
 @pytest.mark.asyncio
