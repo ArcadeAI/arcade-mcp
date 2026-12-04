@@ -185,13 +185,13 @@ class BaseWorker(Worker):
                 except ValueError as error:
                     raise InvalidRequestParamsError(str(error)) from error
             try:
-                output = await ToolExecutor.run(
+                output = await ToolExecutor.run_with_inputs(
                     func=materialized_tool.tool,
                     definition=materialized_tool.definition,
                     input_model=materialized_tool.input_model,
                     output_model=materialized_tool.output_model,
                     context=tool_request.context,
-                    **tool_request.inputs or {},
+                    inputs=tool_request.inputs or {},
                 )
             except MissingClientCapabilities as missing:
                 output = ToolCallOutput(protocol_error=missing.error)
