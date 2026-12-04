@@ -4189,7 +4189,7 @@ class TestToolErrorResponse:
         )
 
         with patch(
-            "arcade_mcp_server.server.ToolExecutor.run",
+            "arcade_mcp_server.server.ToolExecutor.run_with_inputs",
             new_callable=AsyncMock,
             return_value=error_output,
         ):
@@ -4213,7 +4213,7 @@ class TestToolErrorResponse:
         )
 
         with patch(
-            "arcade_mcp_server.server.ToolExecutor.run",
+            "arcade_mcp_server.server.ToolExecutor.run_with_inputs",
             new_callable=AsyncMock,
             return_value=error_output,
         ):
@@ -4234,7 +4234,7 @@ class TestToolErrorResponse:
         )
 
         with patch(
-            "arcade_mcp_server.server.ToolExecutor.run",
+            "arcade_mcp_server.server.ToolExecutor.run_with_inputs",
             new_callable=AsyncMock,
             return_value=error_output,
         ):
@@ -4260,7 +4260,7 @@ class TestToolErrorResponse:
         )
 
         with patch(
-            "arcade_mcp_server.server.ToolExecutor.run",
+            "arcade_mcp_server.server.ToolExecutor.run_with_inputs",
             new_callable=AsyncMock,
             return_value=error_output,
         ):

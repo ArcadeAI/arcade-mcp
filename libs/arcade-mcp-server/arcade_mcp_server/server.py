@@ -1666,13 +1666,13 @@ class MCPServer:
             try:
                 invocation_context._request_ui = request_ui
                 # Execute tool
-                result = await ToolExecutor.run(
+                result = await ToolExecutor.run_with_inputs(
                     func=tool.tool,
                     definition=tool.definition,
                     input_model=tool.input_model,
                     output_model=tool.output_model,
                     context=mctx if mctx is not None else tool_context,
-                    **input_params,
+                    inputs=input_params,
                 )
             except MissingClientCapabilities as missing:
                 if not owns_elicitation:
@@ -2763,13 +2763,13 @@ class MCPServer:
         if mctx is not None:
             mctx.set_tool_context(tool_context)
 
-        result = await ToolExecutor.run(
+        result = await ToolExecutor.run_with_inputs(
             func=tool.tool,
             definition=tool.definition,
             input_model=tool.input_model,
             output_model=tool.output_model,
             context=mctx if mctx is not None else tool_context,
-            **arguments,
+            inputs=arguments,
         )
 
         if result.external is not None and result.error is None:

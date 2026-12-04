@@ -40,6 +40,28 @@ class ToolExecutor:
     ) -> ToolCallOutput:
         """
         Execute a callable function with validated inputs and outputs via Pydantic models.
+
+        The tool's arguments are taken from ``kwargs``, so a tool argument named like
+        one of this method's parameters (``context``, ``func``, ...) cannot be passed
+        here; use ``run_with_inputs`` for that.
+        """
+        return await ToolExecutor.run_with_inputs(
+            func, definition, input_model, output_model, context, kwargs
+        )
+
+    @staticmethod
+    async def run_with_inputs(
+        func: Callable,
+        definition: ToolDefinition,
+        input_model: type[BaseModel],
+        output_model: type[BaseModel],
+        context: ToolContext,
+        inputs: dict[str, Any],
+    ) -> ToolCallOutput:
+        """
+        Execute a callable function with the tool's arguments given as one dict.
+
+        Any argument name works, including ``context``, ``func`` or ``inputs``.
         """
         # only gathering deprecation log for now
         tool_call_logs = []
@@ -54,10 +76,10 @@ class ToolExecutor:
 
         try:
             # serialize the input model
-            inputs = await ToolExecutor._serialize_input(input_model, **kwargs)
+            validated = await ToolExecutor._serialize_input(input_model, inputs)
 
             # prepare the arguments for the function call
-            func_args = inputs.model_dump()
+            func_args = validated.model_dump()
 
             # inject ToolContext, if the target function supports it
             if definition.input.tool_context_parameter_name is not None:
@@ -140,7 +162,7 @@ class ToolExecutor:
         return result
 
     @staticmethod
-    async def _serialize_input(input_model: type[BaseModel], **kwargs: Any) -> BaseModel:
+    async def _serialize_input(input_model: type[BaseModel], inputs: dict[str, Any]) -> BaseModel:
         """
         Serialize the input to a tool function.
         """
@@ -148,7 +170,7 @@ class ToolExecutor:
             # TODO Logging and telemetry
 
             # build in the input model to the tool function
-            inputs = input_model(**kwargs)
+            validated = input_model(**inputs)
 
         except ValidationError as e:
             # IMPORTANT: do NOT include err["input"] or str(e) anywhere in the
@@ -189,7 +211,7 @@ class ToolExecutor:
                 developer_message=f"Input validator raised {type(e).__name__}",
             ) from None
 
-        return inputs
+        return validated
 
     @staticmethod
     async def _serialize_output(output_model: type[BaseModel], results: dict) -> BaseModel:
