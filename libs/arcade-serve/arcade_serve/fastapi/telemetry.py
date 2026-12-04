@@ -39,7 +39,7 @@ try:
     from opentelemetry.sdk import logs as sdk_logs
     from opentelemetry.sdk.logs import LoggerProvider
     from opentelemetry.sdk.logs.export import BatchLogRecordProcessor
-except ImportError:
+except ImportError:  # pragma: no cover - only opentelemetry < 1.46 takes this path
     from opentelemetry._logs import set_logger_provider
     from opentelemetry.exporter.otlp.proto.http._log_exporter import OTLPLogExporter
     from opentelemetry.sdk import _logs as sdk_logs  # type: ignore[no-redef]
