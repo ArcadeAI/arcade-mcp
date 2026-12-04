@@ -188,6 +188,10 @@ _DISABLED_TOOLKITS_ENV = "ARCADE_DISABLED_TOOLKITS"
 # a function name) plus "-", which package names allow.
 _NAME_PART = r"[\w-]+"
 
+# What may separate the entries of a disable list. Whitespace covers a YAML block that
+# puts one entry per line.
+_ENTRY_DELIMITERS = re.compile(r"[,;\s]+")
+
 # (variable, entry) pairs already reported as malformed. A process can build
 # several catalogs from the same environment; the operator needs to hear once.
 _warned_malformed_entries: set[tuple[str, str]] = set()
@@ -204,8 +208,20 @@ def _tool_name_separators() -> tuple[str, ...]:
 
 
 def _read_disable_list(env_var: str) -> list[str]:
-    """The comma-separated entries of an environment variable, stripped, without empty ones."""
-    return [entry.strip() for entry in os.getenv(env_var, "").split(",") if entry.strip()]
+    """The entries of an environment variable, without empty ones.
+
+    Entries are separated by commas, semicolons or whitespace. Quotes around an entry
+    (``docker --env-file`` keeps them in the value) are dropped, and so is an ``@version``
+    suffix: an entry applies to every version of what it names.
+    """
+    entries = []
+    for token in _ENTRY_DELIMITERS.split(os.getenv(env_var, "")):
+        entry = token.strip("\"'")
+        name = entry.partition("@")[0].strip("\"'")
+        entry = name or entry
+        if entry:
+            entries.append(entry)
+    return entries
 
 
 def _warn_malformed_once(env_var: str, entry: str, message: str) -> None:
@@ -231,36 +247,41 @@ def _toolkit_name_keys(name: str) -> set[str]:
     return keys
 
 
+def _tool_name_key(name: str) -> str:
+    """The key a tool name matches on: the catalog spelling, lower-cased.
+
+    The catalog names a tool ``snake_to_pascal_case`` of its function name, so
+    ``export_v2``, ``Export_V2`` and ``ExportV2`` all name the tool ``ExportV2``.
+    """
+    return snake_to_pascal_case(name).lower()
+
+
 @dataclass(frozen=True)
 class _ToolEntryReading:
     """One way to read a disabled-tool entry as a toolkit and a tool."""
 
     toolkit_keys: frozenset[str]
-    tool: str  # lower-cased
-    well_formed: bool  # both parts are plain names
+    tool: str  # a _tool_name_key
 
 
 def _read_tool_entry(entry: str) -> list[_ToolEntryReading]:
     """Every (toolkit, tool) reading of an entry: one per separator it contains.
 
-    ``admin_tools.DeleteAll`` reads as ``admin`` + ``tools.DeleteAll`` and as
-    ``admin_tools`` + ``DeleteAll``. Matching tries every reading; a reading
-    whose tool part is not a plain name cannot be a real tool, so it only counts
-    for matching, not for deciding where an unmatched entry points.
+    ``admin_tools_DeleteAll`` reads as ``admin`` + ``tools_DeleteAll`` and as
+    ``admin_tools`` + ``DeleteAll``. A reading whose toolkit or tool part is not a
+    plain name (``admin`` + ``tools.DeleteAll``) cannot name a real tool, so it is
+    dropped. An entry with no readings left matches nothing.
     """
     readings = []
     for sep in dict.fromkeys(_tool_name_separators()):
         at = entry.find(sep)
         while at != -1:
             toolkit, tool = entry[:at], entry[at + len(sep) :]
-            if toolkit and tool:
+            if re.fullmatch(_NAME_PART, toolkit) and re.fullmatch(_NAME_PART, tool):
                 readings.append(
                     _ToolEntryReading(
                         toolkit_keys=frozenset(_toolkit_name_keys(toolkit)),
-                        tool=tool.lower(),
-                        well_formed=bool(
-                            re.fullmatch(_NAME_PART, toolkit) and re.fullmatch(_NAME_PART, tool)
-                        ),
+                        tool=_tool_name_key(tool),
                     )
                 )
             at = entry.find(sep, at + 1)
@@ -276,9 +297,13 @@ class _DisableList:
     malformed: set[str] = field(default_factory=set)
     matched: set[str] = field(default_factory=set)
 
+    def well_formed(self) -> set[str]:
+        """The entries that can match something."""
+        return self.entries - self.malformed
+
     def unmatched(self) -> set[str]:
         """Well-formed entries that have not matched anything yet."""
-        return self.entries - self.malformed - self.matched
+        return self.well_formed() - self.matched
 
 
 class ToolCatalog(BaseModel):
@@ -315,22 +340,22 @@ class ToolCatalog(BaseModel):
         return self._resources
 
     def _load_disabled_tools(self) -> None:
-        """Load ARCADE_DISABLED_TOOLS, a comma-separated list of tools to keep out of the catalog.
+        """Load ARCADE_DISABLED_TOOLS, a list of tools to keep out of the catalog.
 
         Each entry names one tool as ``Toolkit.Tool``. ``Toolkit_Tool`` (as MCP clients show
         it), ``Toolkit::Tool`` and TOOL_NAME_SEPARATOR are accepted too. The toolkit part
         matches like an ARCADE_DISABLED_TOOLKITS entry; the tool part matches the tool's
-        catalog name. Matching ignores case and the whitespace around entries.
+        catalog name or its function name. Matching ignores case. See _read_disable_list for
+        how entries are separated.
 
-        An entry of any other shape is still applied, in case it is a tool's exact name, but it
-        logs a warning.
+        An entry of any other shape matches nothing and logs a warning.
         """
         for entry in _read_disable_list(_DISABLED_TOOLS_ENV):
             key = entry.lower()
             readings = _read_tool_entry(entry)
             self._disabled_tools.entries.add(key)
             self._disabled_tool_readings[key] = readings
-            if any(reading.well_formed for reading in readings):
+            if readings:
                 continue
 
             self._disabled_tools.malformed.add(key)
@@ -343,18 +368,17 @@ class ToolCatalog(BaseModel):
                 _DISABLED_TOOLS_ENV,
                 entry,
                 f"{_DISABLED_TOOLS_ENV} entry {entry!r} is not in the form "
-                f"Toolkit{TOOL_NAME_SEPARATOR}Tool. It is still applied, but it may not match "
-                f"the tool you meant.{hint}",
+                f"Toolkit{TOOL_NAME_SEPARATOR}Tool, so it disables nothing.{hint}",
             )
 
     def _load_disabled_toolkits(self) -> None:
-        """Load ARCADE_DISABLED_TOOLKITS, a comma-separated list of toolkits to keep out.
+        """Load ARCADE_DISABLED_TOOLKITS, a list of toolkits to keep out of the catalog.
 
-        Each entry is a toolkit name, matched ignoring case and the whitespace around entries,
-        against the name the toolkit was given (``admin_tools``), the name the catalog shows
-        (``AdminTools``) and its package name (``arcade-admin-tools``).
+        Each entry is a toolkit name, matched ignoring case against the name the toolkit was
+        given (``admin_tools``), the name the catalog shows (``AdminTools``) and its package
+        name (``arcade-admin-tools``). See _read_disable_list for how entries are separated.
 
-        An entry that is not a plain name is still applied, but it logs a warning.
+        An entry that is not a plain name matches nothing and logs a warning.
         """
         for entry in _read_disable_list(_DISABLED_TOOLKITS_ENV):
             key = entry.lower()
@@ -365,19 +389,19 @@ class ToolCatalog(BaseModel):
             self._disabled_toolkits.malformed.add(key)
             hint = (
                 f" To disable a single tool, list it in {_DISABLED_TOOLS_ENV}."
-                if any(reading.well_formed for reading in _read_tool_entry(entry))
+                if _read_tool_entry(entry)
                 else ""
             )
             _warn_malformed_once(
                 _DISABLED_TOOLKITS_ENV,
                 entry,
-                f"{_DISABLED_TOOLKITS_ENV} entry {entry!r} is not a plain toolkit name. It is "
-                f"still applied, but it may not match the toolkit you meant.{hint}",
+                f"{_DISABLED_TOOLKITS_ENV} entry {entry!r} is not a plain toolkit name, so it "
+                f"disables nothing.{hint}",
             )
 
     def _is_tool_disabled(self, toolkit_names: set[str], tool_name: str) -> bool:
         """Whether an ARCADE_DISABLED_TOOLS entry names this tool. Records the match."""
-        tool = tool_name.lower()
+        tool = _tool_name_key(tool_name)
         matched = {
             key
             for key, readings in self._disabled_tool_readings.items()
@@ -391,7 +415,9 @@ class ToolCatalog(BaseModel):
         names = _toolkit_name_keys(toolkit_name)
         self._toolkit_names_seen |= names
         matched = {
-            entry for entry in self._disabled_toolkits.entries if _toolkit_name_keys(entry) & names
+            entry
+            for entry in self._disabled_toolkits.well_formed()
+            if _toolkit_name_keys(entry) & names
         }
         if not matched:
             return False
@@ -410,7 +436,7 @@ class ToolCatalog(BaseModel):
         reading points into a disabled toolkit counts as covered.
         """
         for key in sorted(self._disabled_tools.unmatched()):
-            readings = [r for r in self._disabled_tool_readings[key] if r.well_formed]
+            readings = self._disabled_tool_readings[key]
             if all(r.toolkit_keys & self._disabled_toolkit_names for r in readings):
                 continue
             if any(r.toolkit_keys & self._toolkit_names_seen for r in readings):

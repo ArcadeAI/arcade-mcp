@@ -106,6 +106,50 @@ def _infos(caplog: pytest.LogCaptureFixture) -> list[str]:
         ("ARCADE_DISABLED_TOOLS", "Admin_ExportV2", {"Admin.ExportV2"}),
         # Whitespace after the comma in the toolkit list.
         ("ARCADE_DISABLED_TOOLKITS", "Billing, Admin", ALL_ADMIN_TOOLS),
+        # One entry per line, as a YAML block scalar writes it.
+        (
+            "ARCADE_DISABLED_TOOLS",
+            "Admin.DeleteAll\nAdmin.ExportV2\n",
+            {"Admin.DeleteAll", "Admin.ExportV2"},
+        ),
+        (
+            "ARCADE_DISABLED_TOOLS",
+            "Admin.DeleteAll\r\n\tAdmin.ExportV2",
+            {"Admin.DeleteAll", "Admin.ExportV2"},
+        ),
+        ("ARCADE_DISABLED_TOOLKITS", "Billing\nAdmin", ALL_ADMIN_TOOLS),
+        # Semicolons between entries.
+        (
+            "ARCADE_DISABLED_TOOLS",
+            "Admin.DeleteAll;Admin.ExportV2; Admin.ResetPasswords",
+            ALL_ADMIN_TOOLS,
+        ),
+        ("ARCADE_DISABLED_TOOLKITS", "Billing;Admin", ALL_ADMIN_TOOLS),
+        # Spaces between entries.
+        (
+            "ARCADE_DISABLED_TOOLS",
+            "Admin.DeleteAll Admin.ExportV2",
+            {"Admin.DeleteAll", "Admin.ExportV2"},
+        ),
+        ("ARCADE_DISABLED_TOOLKITS", "Billing Admin", ALL_ADMIN_TOOLS),
+        # Quotes, which docker --env-file keeps in the value.
+        ("ARCADE_DISABLED_TOOLS", '"Admin.ExportV2"', {"Admin.ExportV2"}),
+        ("ARCADE_DISABLED_TOOLS", "'Admin.ExportV2'", {"Admin.ExportV2"}),
+        (
+            "ARCADE_DISABLED_TOOLS",
+            '"Admin.DeleteAll, Admin.ExportV2"',
+            {"Admin.DeleteAll", "Admin.ExportV2"},
+        ),
+        ("ARCADE_DISABLED_TOOLKITS", '"Admin"', ALL_ADMIN_TOOLS),
+        # A version suffix: the entry disables the tool at every version.
+        ("ARCADE_DISABLED_TOOLS", "Admin.ExportV2@1.0.0", {"Admin.ExportV2"}),
+        ("ARCADE_DISABLED_TOOLS", '"Admin.ExportV2@1.0.0"', {"Admin.ExportV2"}),
+        ("ARCADE_DISABLED_TOOLKITS", "Admin@2.1.0", ALL_ADMIN_TOOLS),
+        # The tool's Python function name, and other snake_case spellings of the tool.
+        ("ARCADE_DISABLED_TOOLS", "Admin.export_v2", {"Admin.ExportV2"}),
+        ("ARCADE_DISABLED_TOOLS", "Admin.Reset_Passwords", {"Admin.ResetPasswords"}),
+        ("ARCADE_DISABLED_TOOLS", "Admin_delete_all", {"Admin.DeleteAll"}),
+        ("ARCADE_DISABLED_TOOLS", "admin::RESET_PASSWORDS", {"Admin.ResetPasswords"}),
     ],
 )
 def test_disabled_entry_removes_tool(monkeypatch, env_var, value, disabled):
@@ -217,6 +261,31 @@ def test_tool_entry_with_snake_toolkit_is_applied_beside_a_prefix_toolkit(monkey
 @pytest.mark.parametrize(
     ("value", "remaining"),
     [
+        # Google_Search names the tool Search in Google, not the toolkit GoogleSearch.
+        ("Google_Search", {"GoogleSearch.Search", "Google.SendEmail"}),
+        ("Google.Search", {"GoogleSearch.Search", "Google.SendEmail"}),
+        ("GoogleSearch.Search", {"Google.Search", "Google.SendEmail"}),
+        ("google_search.search", {"Google.Search", "Google.SendEmail"}),
+    ],
+)
+def test_tool_entry_does_not_reach_a_toolkit_that_shares_its_prefix(monkeypatch, value, remaining):
+    @tool(name="Search")
+    def search_tool() -> str:
+        """Search the web."""
+        return "results"
+
+    monkeypatch.setenv("ARCADE_DISABLED_TOOLS", value)
+    catalog = ToolCatalog()
+    catalog.add_tool(search_tool, "Google")
+    catalog.add_tool(send_email, "Google")
+    catalog.add_tool(search_tool, "GoogleSearch")
+
+    assert _cataloged(catalog) == remaining
+
+
+@pytest.mark.parametrize(
+    ("value", "remaining"),
+    [
         # Control: the configured separator worked before.
         ("Admin_DeleteAll", {"Admin_ExportV2", "Admin_ResetPasswords"}),
         ("Admin_DeleteAll, Admin.ExportV2", {"Admin_ResetPasswords"}),
@@ -287,7 +356,7 @@ class TestMalformedEntriesWarn:
         [
             "Admin",  # a toolkit name in the tools variable
             "Admin:DeleteAll",
-            "Admin.DeleteAll@1.0.0",
+            "@1.0.0",
             "Admin.",
             ".DeleteAll",
         ],
@@ -311,7 +380,7 @@ class TestMalformedEntriesWarn:
 
         assert "ARCADE_DISABLED_TOOLKITS" in _warnings(caplog)[0]
 
-    @pytest.mark.parametrize("value", ["Admin.DeleteAll", "Admin DeleteAll", "Admin/Tools"])
+    @pytest.mark.parametrize("value", ["Admin.DeleteAll", "Admin:Tools", "Admin/Tools"])
     def test_malformed_toolkit_entry_warns(self, monkeypatch, caplog, value):
         monkeypatch.setenv("ARCADE_DISABLED_TOOLKITS", value)
 
@@ -323,14 +392,40 @@ class TestMalformedEntriesWarn:
         assert "ARCADE_DISABLED_TOOLKITS" in warnings[0]
         assert repr(value) in warnings[0]
 
-    def test_malformed_entry_is_still_applied_and_the_warning_says_so(self, monkeypatch, caplog):
-        monkeypatch.setenv("ARCADE_DISABLED_TOOLKITS", "my kit")
+    @pytest.mark.parametrize(
+        ("env_var", "value"),
+        [
+            ("ARCADE_DISABLED_TOOLS", "Admin"),
+            ("ARCADE_DISABLED_TOOLS", "Admin:DeleteAll"),
+            ("ARCADE_DISABLED_TOOLS", "Admin.Delete/All"),
+            ("ARCADE_DISABLED_TOOLKITS", "Admin/Tools"),
+            ("ARCADE_DISABLED_TOOLKITS", "Admin.DeleteAll"),
+        ],
+    )
+    def test_malformed_entry_disables_nothing_and_the_warning_says_so(
+        self, monkeypatch, caplog, env_var, value
+    ):
+        monkeypatch.setenv(env_var, value)
 
         with caplog.at_level(logging.WARNING, logger="arcade_core.catalog"):
-            catalog = _build_catalog("MyKit")
+            catalog = _build_catalog()
 
-        assert _cataloged(catalog) == set()
-        assert "still applied" in _warnings(caplog)[0]
+        assert _cataloged(catalog) == ALL_ADMIN_TOOLS
+        warnings = _warnings(caplog)
+        assert len(warnings) == 1, warnings
+        assert "disables nothing" in warnings[0]
+        assert "still applied" not in warnings[0]
+
+    def test_each_malformed_entry_in_a_list_warns(self, monkeypatch, caplog):
+        monkeypatch.setenv("ARCADE_DISABLED_TOOLS", "Admin.DeleteAll\nAdmin\nAdmin:ExportV2")
+
+        with caplog.at_level(logging.WARNING, logger="arcade_core.catalog"):
+            catalog = _build_catalog()
+
+        assert _cataloged(catalog) == {"Admin.ExportV2", "Admin.ResetPasswords"}
+        warnings = _warnings(caplog)
+        assert len(warnings) == 2, warnings
+        assert all("disables nothing" in warning for warning in warnings)
 
     def test_malformed_entry_warns_once_per_process(self, monkeypatch, caplog):
         monkeypatch.setenv("ARCADE_DISABLED_TOOLS", "Admin")

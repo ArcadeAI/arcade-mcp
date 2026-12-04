@@ -310,7 +310,7 @@ def test_load_disabled_tools(monkeypatch):
         + " SampleToolkitOne_SampleToolTwo ,"  # Toolkit_Tool, as MCP clients show it
         + "SampleToolkitTwo::SampleToolThree,"  # Toolkit::Tool
         + "SampleToolkit4.SampleTool5,"  # digits
-        + "SampleToolkitTwo.SampleToolFour@0.0.1,"  # malformed: versions are not supported
+        + "SampleToolkitTwo.SampleToolFour@0.0.1,"  # a version applies to every version
         + "SampleToolkitThree"  # malformed: a toolkit, not a tool
     )
 
@@ -322,13 +322,10 @@ def test_load_disabled_tools(monkeypatch):
         "sampletoolkitone_sampletooltwo",
         "sampletoolkittwo::sampletoolthree",
         "sampletoolkit4.sampletool5",
-        "sampletoolkittwo.sampletoolfour@0.0.1",
+        "sampletoolkittwo.sampletoolfour",
         "sampletoolkitthree",
     }
-    assert catalog._disabled_tools.malformed == {
-        "sampletoolkittwo.sampletoolfour@0.0.1",
-        "sampletoolkitthree",
-    }
+    assert catalog._disabled_tools.malformed == {"sampletoolkitthree"}
 
 
 def test_add_tool_with_disabled_tool(monkeypatch):
