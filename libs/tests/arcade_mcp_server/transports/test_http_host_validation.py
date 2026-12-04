@@ -580,6 +580,35 @@ class TestWorkerRoutes:
         assert loopback.status_code == 200, loopback.text
         assert loopback.json()["success"] is True
 
+    def test_auth_disabled_spoofed_host_is_rejected_under_a_root_path(self, tool_catalog) -> None:
+        app = create_arcade_mcp(
+            tool_catalog, mcp_settings=self._settings(auth_disabled=True), bind_host="127.0.0.1"
+        )
+        # Under uvicorn's --root-path the ASGI path keeps the prefix and the router strips it.
+        with TestClient(app, base_url="http://127.0.0.1:8000", root_path="/api") as client:
+            spoofed = client.post(
+                "/api/worker/tools/invoke",
+                headers={"Host": "attacker.example"},
+                json=WORKER_INVOKE,
+            )
+            loopback = client.post(
+                "/api/worker/tools/invoke", headers={"Host": "localhost:8000"}, json=WORKER_INVOKE
+            )
+        _assert_host_rejected(spoofed)
+        assert loopback.status_code == 200, loopback.text
+        assert loopback.json()["success"] is True
+
+    def test_auth_disabled_worker_routes_are_refused_before_startup(self, tool_catalog) -> None:
+        app = create_arcade_mcp(
+            tool_catalog, mcp_settings=self._settings(auth_disabled=True), bind_host="127.0.0.1"
+        )
+        # Without the lifespan there is no session manager to check the Host against.
+        client = TestClient(app, base_url="http://127.0.0.1:8000")
+        resp = client.post(
+            "/worker/tools/invoke", headers={"Host": "attacker.example"}, json=WORKER_INVOKE
+        )
+        _assert_host_rejected(resp)
+
     def test_auth_disabled_non_loopback_bind_is_not_checked(self, tool_catalog) -> None:
         app = create_arcade_mcp(
             tool_catalog,

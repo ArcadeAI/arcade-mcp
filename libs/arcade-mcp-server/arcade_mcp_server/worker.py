@@ -25,6 +25,7 @@ from fastapi import FastAPI
 from loguru import logger
 from starlette.requests import Request
 from starlette.responses import Response
+from starlette.routing import get_route_path
 from starlette.types import ASGIApp, Receive, Scope, Send
 
 from arcade_mcp_server.fastapi.auth_routes import create_auth_router
@@ -34,8 +35,12 @@ from arcade_mcp_server.resource_server.base import ResourceServerValidator
 from arcade_mcp_server.resource_server.middleware import ResourceServerMiddleware
 from arcade_mcp_server.server import MCPServer
 from arcade_mcp_server.settings import MCPSettings
-from arcade_mcp_server.transports.http_session_manager import HTTPSessionManager
-from arcade_mcp_server.types import Resource, ResourceTemplate
+from arcade_mcp_server.transports.http_session_manager import (
+    HOST_NOT_ALLOWED_MESSAGE,
+    HTTPSessionManager,
+    _create_transport_error_response,
+)
+from arcade_mcp_server.types import INVALID_REQUEST, Resource, ResourceTemplate
 
 
 class CustomUvicornServer(uvicorn.Server):
@@ -84,12 +89,17 @@ class _WorkerHostCheckMiddleware:
         self._get_session_manager = get_session_manager
 
     async def __call__(self, scope: Scope, receive: Receive, send: Send) -> None:
-        path = scope.get("path", "") if scope["type"] == "http" else ""
+        # Match the path the router dispatches on, which excludes any root_path prefix.
+        path = get_route_path(scope) if scope["type"] == "http" else ""
         if path == "/worker" or path.startswith("/worker/"):
             session_manager = self._get_session_manager()
-            if session_manager is not None and await session_manager.reject_disallowed_host(
-                scope, receive, send
-            ):
+            if session_manager is None:
+                refusal = _create_transport_error_response(
+                    403, HOST_NOT_ALLOWED_MESSAGE, INVALID_REQUEST
+                )
+                await refusal(scope, receive, send)
+                return
+            if await session_manager.reject_disallowed_host(scope, receive, send):
                 return
         await self._app(scope, receive, send)
 
