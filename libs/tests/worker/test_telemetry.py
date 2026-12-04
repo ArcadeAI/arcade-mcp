@@ -1,8 +1,19 @@
+import logging
+from io import StringIO
 from unittest.mock import MagicMock, patch
 
 import pytest
+from arcade_serve.fastapi import telemetry
 from arcade_serve.fastapi.telemetry import OTELHandler, ShutdownError
 from fastapi import FastAPI
+from opentelemetry.instrumentation.aiohttp_client import AioHttpClientInstrumentor
+from opentelemetry.instrumentation.httpx import HTTPXClientInstrumentor
+from opentelemetry.instrumentation.logging import LoggingInstrumentor
+from opentelemetry.instrumentation.logging.handler import LoggingHandler
+from opentelemetry.instrumentation.requests import RequestsInstrumentor
+from opentelemetry.sdk.logs.export import InMemoryLogRecordExporter
+from opentelemetry.sdk.metrics.export import ConsoleMetricExporter
+from opentelemetry.sdk.trace.export.in_memory_span_exporter import InMemorySpanExporter
 
 
 @pytest.fixture
@@ -132,3 +143,137 @@ def test_get_meter(
 
     # Verify that get_meter_provider is called
     mock_get_meter_provider.assert_called_once()
+
+
+@pytest.fixture
+def root_logger_handlers():
+    root = logging.getLogger()
+    saved_handlers = root.handlers.copy()
+    saved_level = root.level
+    for stale in _otel_log_handlers(root):
+        root.removeHandler(stale)
+    yield root
+    root.handlers = saved_handlers
+    root.setLevel(saved_level)
+
+
+@pytest.fixture
+def in_memory_exporters(monkeypatch):
+    span_exporter = InMemorySpanExporter()
+    log_exporter = InMemoryLogRecordExporter()
+    monkeypatch.setattr(telemetry, "OTLPSpanExporter", lambda: span_exporter)
+    monkeypatch.setattr(telemetry, "OTLPLogExporter", lambda: log_exporter)
+    monkeypatch.setattr(
+        telemetry, "OTLPMetricExporter", lambda: ConsoleMetricExporter(out=StringIO())
+    )
+    return span_exporter, log_exporter
+
+
+@pytest.fixture
+def uninstrument_clients():
+    yield
+    for instrumentor in (
+        HTTPXClientInstrumentor(),
+        AioHttpClientInstrumentor(),
+        RequestsInstrumentor(),
+        LoggingInstrumentor(),
+    ):
+        if instrumentor.is_instrumented_by_opentelemetry:
+            instrumentor.uninstrument()
+
+
+def _otel_log_handlers(root: logging.Logger) -> list[logging.Handler]:
+    return [h for h in root.handlers if isinstance(h, LoggingHandler)]
+
+
+@pytest.mark.parametrize(
+    "env",
+    [
+        pytest.param({}, id="no-otel-logging-env"),
+        pytest.param(
+            {"OTEL_PYTHON_LOGGING_AUTO_INSTRUMENTATION_ENABLED": "true"},
+            id="legacy-sdk-auto-instrumentation-enabled",
+        ),
+        pytest.param(
+            {"OTEL_PYTHON_LOGGING_AUTO_INSTRUMENTATION_ENABLED": "false"},
+            id="legacy-sdk-auto-instrumentation-disabled",
+        ),
+        pytest.param(
+            {"OTEL_PYTHON_LOG_AUTO_INSTRUMENTATION": "false"},
+            id="logging-instrumentation-disabled",
+        ),
+    ],
+)
+def test_stdlib_logs_export_through_exactly_one_handler(
+    env, monkeypatch, app, root_logger_handlers, in_memory_exporters, uninstrument_clients
+):
+    for name, value in env.items():
+        monkeypatch.setenv(name, value)
+    _, log_exporter = in_memory_exporters
+
+    handler = OTELHandler(enable=True, log_level=logging.INFO)
+    handler.instrument_app(app)
+    try:
+        assert len(_otel_log_handlers(root_logger_handlers)) == 1
+
+        logging.getLogger("arcade.test").warning("exported through otel")
+        assert handler._logger_provider is not None
+        handler._logger_provider.force_flush()
+
+        bodies = [log.log_record.body for log in log_exporter.get_finished_logs()]
+        assert bodies.count("exported through otel") == 1
+    finally:
+        handler.shutdown()
+
+
+def test_existing_otel_log_handler_is_not_duplicated(
+    app, root_logger_handlers, in_memory_exporters, uninstrument_clients
+):
+    LoggingInstrumentor().instrument()
+    assert len(_otel_log_handlers(root_logger_handlers)) == 1
+
+    handler = OTELHandler(enable=True)
+    handler.instrument_app(app)
+    try:
+        assert len(_otel_log_handlers(root_logger_handlers)) == 1
+    finally:
+        handler.shutdown()
+
+
+def test_http_clients_are_instrumented_through_public_api(
+    app, root_logger_handlers, in_memory_exporters, uninstrument_clients
+):
+    handler = OTELHandler(enable=True)
+    handler.instrument_app(app)
+    try:
+        assert HTTPXClientInstrumentor().is_instrumented_by_opentelemetry
+        assert AioHttpClientInstrumentor().is_instrumented_by_opentelemetry
+        assert RequestsInstrumentor().is_instrumented_by_opentelemetry
+    finally:
+        handler.shutdown()
+
+
+def test_shutdown_detaches_the_log_handler(
+    app, root_logger_handlers, in_memory_exporters, uninstrument_clients
+):
+    handler = OTELHandler(enable=True)
+    handler.instrument_app(app)
+    handler.shutdown()
+
+    assert _otel_log_handlers(root_logger_handlers) == []
+
+
+def test_resource_uses_stable_semconv_attribute_names(
+    monkeypatch, app, root_logger_handlers, in_memory_exporters, uninstrument_clients
+):
+    monkeypatch.setenv("ARCADE_ENVIRONMENT", "staging")
+    handler = OTELHandler(enable=True, service_name="svc", service_version="1.2.3")
+    handler.instrument_app(app)
+    try:
+        assert dict(handler.resource.attributes) == {
+            "service.name": "svc",
+            "service.version": "1.2.3",
+            "deployment.environment.name": "staging",
+        }
+    finally:
+        handler.shutdown()

@@ -15,24 +15,24 @@ warnings.filterwarnings(
 
 from fastapi import FastAPI
 from opentelemetry import trace
-from opentelemetry._logs import set_logger_provider
-from opentelemetry.exporter.otlp.proto.http._log_exporter import OTLPLogExporter
+from opentelemetry.exporter.otlp.proto.http.log_exporter import OTLPLogExporter
 from opentelemetry.exporter.otlp.proto.http.metric_exporter import OTLPMetricExporter
 from opentelemetry.exporter.otlp.proto.http.trace_exporter import OTLPSpanExporter
 from opentelemetry.instrumentation.aiohttp_client import AioHttpClientInstrumentor
 from opentelemetry.instrumentation.fastapi import FastAPIInstrumentor
 from opentelemetry.instrumentation.httpx import HTTPXClientInstrumentor
+from opentelemetry.instrumentation.logging.handler import LoggingHandler
 from opentelemetry.instrumentation.requests import RequestsInstrumentor
+from opentelemetry.logs import set_logger_provider
 from opentelemetry.metrics import Meter, get_meter_provider, set_meter_provider
-from opentelemetry.sdk._logs import LoggerProvider, LoggingHandler
-from opentelemetry.sdk._logs.export import BatchLogRecordProcessor
+from opentelemetry.sdk.logs import LoggerProvider
+from opentelemetry.sdk.logs.export import BatchLogRecordProcessor
 from opentelemetry.sdk.metrics import MeterProvider
 from opentelemetry.sdk.metrics.export import PeriodicExportingMetricReader
 from opentelemetry.sdk.resources import Resource
 from opentelemetry.sdk.trace import ReadableSpan, TracerProvider
 from opentelemetry.sdk.trace.export import BatchSpanProcessor
-from opentelemetry.semconv._incubating.attributes import deployment_attributes
-from opentelemetry.semconv.attributes import service_attributes
+from opentelemetry.semconv.attributes import deployment_attributes, service_attributes
 
 from arcade_serve.fastapi import _arcade_telemetry
 
@@ -64,6 +64,7 @@ class OTELHandler:
         self._otlp_metric_exporter: Optional[OTLPMetricExporter] = None
         self._logger_provider: Optional[LoggerProvider] = None
         self._log_processor: Optional[BatchLogRecordProcessor] = None
+        self._log_handler: Optional[LoggingHandler] = None
         self._arcade_telemetry_handle: Optional[Any] = None
         self.environment = os.environ.get("ARCADE_ENVIRONMENT", "local")
 
@@ -86,9 +87,9 @@ class OTELHandler:
                 )
                 # Omit tracer_provider so the instrumentors resolve the global
                 # provider set by arcade-telemetry (the API's documented default).
-                HTTPXClientInstrumentor()._instrument()
-                AioHttpClientInstrumentor()._instrument()
-                RequestsInstrumentor()._instrument()
+                HTTPXClientInstrumentor().instrument()
+                AioHttpClientInstrumentor().instrument()
+                RequestsInstrumentor().instrument()
                 return
             # init_providers returned None (arcade-telemetry import race or
             # internal opt-out) — fall through to the in-house OTLP setup so
@@ -116,9 +117,9 @@ class OTELHandler:
         tracer_provider = self._tracer_provider
         if tracer_provider is None:
             raise RuntimeError("tracer provider was not initialized")
-        HTTPXClientInstrumentor()._instrument(tracer_provider=tracer_provider)
-        AioHttpClientInstrumentor()._instrument(tracer_provider=tracer_provider)
-        RequestsInstrumentor()._instrument(tracer_provider=tracer_provider)
+        HTTPXClientInstrumentor().instrument(tracer_provider=tracer_provider)
+        AioHttpClientInstrumentor().instrument(tracer_provider=tracer_provider)
+        RequestsInstrumentor().instrument(tracer_provider=tracer_provider)
 
     def _init_tracer(self) -> None:
         self._tracer_provider = TracerProvider(resource=self.resource)
@@ -167,8 +168,16 @@ class OTELHandler:
         self._log_processor = BatchLogRecordProcessor(otlp_log_exporter)
         self._logger_provider.add_log_record_processor(self._log_processor)
 
-        handler = LoggingHandler(level=log_level, logger_provider=self._logger_provider)
-        logging.getLogger().addHandler(handler)
+        # Constructed directly rather than through LoggingInstrumentor, which installs
+        # no handler at all when OTEL_PYTHON_LOGGING_AUTO_INSTRUMENTATION_ENABLED=true.
+        # A handler already on the root logger (e.g. from opentelemetry-instrument) is
+        # kept so records are not exported twice.
+        root_logger = logging.getLogger()
+        if not any(isinstance(h, LoggingHandler) for h in root_logger.handlers):
+            self._log_handler = LoggingHandler(
+                level=log_level, logger_provider=self._logger_provider
+            )
+            root_logger.addHandler(self._log_handler)
 
         # Create a filter for urllib3 connection logs related to OpenTelemetry
         class OTELConnectionFilter(logging.Filter):
@@ -197,6 +206,9 @@ class OTELHandler:
     def _shutdown_logging(self) -> None:
         if self._logger_provider is None:
             raise ShutdownError("Log provider not initialized. Failed to shutdown")
+        if self._log_handler is not None:
+            logging.getLogger().removeHandler(self._log_handler)
+            self._log_handler = None
         self._logger_provider.shutdown()
 
     def shutdown(self) -> None:

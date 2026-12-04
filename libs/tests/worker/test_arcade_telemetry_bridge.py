@@ -138,9 +138,9 @@ def test_otel_handler_delegates_when_arcade_telemetry_present(
     mock_fastapi_instrumentor.return_value.instrument_app.assert_called_once_with(
         app, excluded_urls="/worker/health", exclude_spans=["send", "receive"]
     )
-    mock_httpx.return_value._instrument.assert_called_once_with()
-    mock_aiohttp.return_value._instrument.assert_called_once_with()
-    mock_requests.return_value._instrument.assert_called_once_with()
+    mock_httpx.return_value.instrument.assert_called_once_with()
+    mock_aiohttp.return_value.instrument.assert_called_once_with()
+    mock_requests.return_value.instrument.assert_called_once_with()
 
     # Shutdown delegates to the arcade-telemetry handle and does NOT touch the
     # OTLP exporter shutdown path (which would crash since exporters were never
@@ -254,14 +254,14 @@ def test_otel_handler_uses_builtin_when_arcade_telemetry_absent(
 def test_create_arcade_mcp_starts_with_otlp_endpoint_and_noop_providers(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    from opentelemetry import _logs, metrics, trace
-    from opentelemetry._logs import NoOpLoggerProvider
+    from opentelemetry import logs, metrics, trace
+    from opentelemetry.logs import NoOpLoggerProvider
     from opentelemetry.metrics import NoOpMeterProvider
     from opentelemetry.trace import NoOpTracerProvider
 
     monkeypatch.setattr(trace, "_TRACER_PROVIDER", NoOpTracerProvider())
     monkeypatch.setattr(metrics._internal, "_METER_PROVIDER", NoOpMeterProvider())
-    monkeypatch.setattr(_logs._internal, "_LOGGER_PROVIDER", NoOpLoggerProvider())
+    monkeypatch.setattr(logs._internal, "_LOGGER_PROVIDER", NoOpLoggerProvider())
     monkeypatch.setenv("MCP_SERVER_NAME", "test-mcp")
     monkeypatch.setenv("MCP_SERVER_VERSION", "0.1.0")
     monkeypatch.setenv("OTEL_EXPORTER_OTLP_ENDPOINT", "http://127.0.0.1:4318")

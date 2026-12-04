@@ -1,6 +1,6 @@
 [project]
 name = "arcade-serve"
-version = "3.8.0"
+version = "3.9.0"
 description = "Arcade Serve - Serving infrastructure for Arcade tools and workers"
 readme = "README.md"
 license = {text = "MIT"}
@@ -20,16 +20,20 @@ classifiers = [
 requires-python = ">=3.10"
 dependencies = [
     "arcade-core>=4.24.0,<5.0.0",
-    "fastapi>=0.115.3",
-    "uvicorn>=0.30.0",
-    "watchfiles>=1.0.5",
-    "sse-starlette>=2.0.0",
-    "opentelemetry-instrumentation-fastapi>=0.59b0",
-    "opentelemetry-exporter-otlp-proto-http>=1.38.0",
-    "opentelemetry-exporter-otlp-proto-common>=1.38.0",
-    "opentelemetry-instrumentation-httpx>=0.59b0",
-    "opentelemetry-instrumentation-aiohttp-client>=0.59b0",
-    "opentelemetry-instrumentation-requests>=0.59b0",
+    "fastapi>=0.115.3,<1.0.0",
+    "uvicorn>=0.30.0,<1.0.0",
+    "watchfiles>=1.0.5,<2.0.0",
+    "sse-starlette>=2.0.0,<4.0.0",
+    "opentelemetry-api>=1.46.0,<2.0.0",
+    "opentelemetry-sdk>=1.46.0,<2.0.0",
+    "opentelemetry-semantic-conventions>=0.67b0,<1.0.0",
+    "opentelemetry-instrumentation-fastapi>=0.67b0,<1.0.0",
+    "opentelemetry-instrumentation-logging>=0.67b0,<1.0.0",
+    "opentelemetry-exporter-otlp-proto-http>=1.46.0,<2.0.0",
+    "opentelemetry-exporter-otlp-proto-common>=1.46.0,<2.0.0",
+    "opentelemetry-instrumentation-httpx>=0.67b0,<1.0.0",
+    "opentelemetry-instrumentation-aiohttp-client>=0.67b0,<1.0.0",
+    "opentelemetry-instrumentation-requests>=0.67b0,<1.0.0",
     "aiohttp>=3.0.0,<4.0.0",
 ]
 
