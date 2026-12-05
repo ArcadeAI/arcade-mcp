@@ -22,7 +22,7 @@ classifiers = [
 requires-python = ">=3.10"
 dependencies = [
     "arcade-core>=4.27.0,<5.0.0",
-    "arcade-serve>=3.7.0,<4.0.0",
+    "arcade-serve>=3.8.1,<4.0.0",
     "arcade-tdk>=3.15.2,<4.0.0",
     "arcadepy>=1.5.0",
     "pydantic>=2.0.0",
@@ -36,8 +36,8 @@ dependencies = [
     "pydantic-settings>=2.10.1",
     "joserfc>=1.5.0",
     "httpx>=0.27.0,<1.0.0",
-    "opentelemetry-api>=1.20.0",
-    "opentelemetry-sdk>=1.20.0",
+    "opentelemetry-api>=1.45.2,!=1.46.0",
+    "opentelemetry-sdk>=1.45.2",
 ]
 
 [project.optional-dependencies]

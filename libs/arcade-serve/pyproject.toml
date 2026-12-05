@@ -1,6 +1,6 @@
 [project]
 name = "arcade-serve"
-version = "3.8.0"
+version = "3.8.2"
 description = "Arcade Serve - Serving infrastructure for Arcade tools and workers"
 readme = "README.md"
 license = {text = "MIT"}
@@ -24,7 +24,10 @@ dependencies = [
     "uvicorn>=0.30.0",
     "watchfiles>=1.0.5",
     "sse-starlette>=2.0.0",
+    "opentelemetry-api>=1.45.2,!=1.46.0",
+    "opentelemetry-sdk>=1.45.2",
     "opentelemetry-instrumentation-fastapi>=0.59b0",
+    "opentelemetry-instrumentation-logging>=0.66b3",
     "opentelemetry-exporter-otlp-proto-http>=1.38.0",
     "opentelemetry-exporter-otlp-proto-common>=1.38.0",
     "opentelemetry-instrumentation-httpx>=0.59b0",
