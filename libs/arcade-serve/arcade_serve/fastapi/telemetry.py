@@ -193,7 +193,9 @@ class OTELHandler:
         root_logger = logging.getLogger()
         if not any(isinstance(h, _OTEL_LOG_HANDLER_TYPES) for h in root_logger.handlers):
             self._log_handler = LoggingHandler(
-                level=log_level, logger_provider=self._logger_provider
+                level=log_level,
+                logger_provider=self._logger_provider,
+                log_code_attributes=True,
             )
             root_logger.addHandler(self._log_handler)
 
