@@ -6,6 +6,7 @@ import sys
 from pathlib import Path
 
 from arcade_core.subprocess_utils import (
+    background_helper_cwd,
     build_windows_hidden_startupinfo,
     get_windows_no_window_creationflags,
 )
@@ -77,6 +78,11 @@ class UsageService:
             "is_anon": is_anon,
         })
 
+        try:
+            cwd = background_helper_cwd()
+        except OSError:
+            return
+
         cmd_executable = _resolve_background_python_executable()
 
         cmd = [cmd_executable, "-m", "arcade_core.usage"]
@@ -101,6 +107,7 @@ class UsageService:
                 startupinfo=startupinfo,
                 close_fds=True,
                 env=env,
+                cwd=cwd,
             )
         else:
             # Unix: Use start_new_session to detach from terminal
@@ -112,6 +119,7 @@ class UsageService:
                 start_new_session=True,
                 close_fds=True,
                 env=env,
+                cwd=cwd,
             )
 
 

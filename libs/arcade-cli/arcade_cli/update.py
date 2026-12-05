@@ -19,6 +19,7 @@ from urllib.request import urlopen
 
 from arcade_core.constants import ARCADE_CONFIG_PATH
 from arcade_core.subprocess_utils import (
+    background_helper_cwd,
     build_windows_hidden_startupinfo,
     get_windows_no_window_creationflags,
 )
@@ -88,6 +89,7 @@ def fork_background_check() -> None:
         "from arcade_cli.update import _background_check; _background_check()",
     ]
     with contextlib.suppress(Exception):
+        cwd = background_helper_cwd()
         if sys.platform == "win32":
             subprocess.Popen(
                 cmd,
@@ -97,6 +99,7 @@ def fork_background_check() -> None:
                 creationflags=get_windows_no_window_creationflags(new_process_group=True),
                 startupinfo=build_windows_hidden_startupinfo(),
                 close_fds=True,
+                cwd=cwd,
             )
         else:
             subprocess.Popen(
@@ -106,6 +109,7 @@ def fork_background_check() -> None:
                 stderr=subprocess.DEVNULL,
                 start_new_session=True,
                 close_fds=True,
+                cwd=cwd,
             )
 
 
