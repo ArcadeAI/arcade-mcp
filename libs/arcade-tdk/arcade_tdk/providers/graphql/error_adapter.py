@@ -17,9 +17,13 @@ from arcade_tdk.providers.http.error_adapter import BaseHTTPErrorMapper
 
 logger = logging.getLogger(__name__)
 
-# A GraphQL API's error text can carry internal details or echo request content back, so it
-# never reaches the agent: the agent gets a fixed message per error class, and the API's
-# messages and codes go to developer_message.
+# The agent gets a fixed message per error class. For a 4xx query error, the messages in the
+# API's `errors` payload follow it, labeled as the API's: they say what was wrong with the call,
+# often by quoting the call's arguments, and that is what the agent needs to fix it. Server
+# errors and rate limits get the fixed message only, because nothing in the API's text helps the
+# agent there. A transport error's text is the HTTP client's status line and request URL rather
+# than the API's, so it never reaches the agent. The API's messages and codes always go to
+# developer_message.
 RATE_LIMITED_MESSAGE = (
     "The upstream service is rate-limiting requests for this account. Retry shortly."
 )
@@ -105,14 +109,19 @@ def _load_gql_transport_errors() -> (
     )
 
 
+def _message_text(message: Any) -> str:
+    """Return the error message as text, or "" if there is none."""
+    if not message:
+        return ""
+    try:
+        return str(message)
+    except Exception:
+        return ""
+
+
 def _extract_error_message(message: Any) -> str:
     """Return the error message or a fallback."""
-    if not message:
-        return "Unknown GraphQL error"
-    try:
-        return str(message) or "Unknown GraphQL error"
-    except Exception:
-        return "Unknown GraphQL error"
+    return _message_text(message) or "Unknown GraphQL error"
 
 
 class GraphQLErrorAdapter(BaseHTTPErrorMapper):
@@ -172,10 +181,9 @@ class GraphQLErrorAdapter(BaseHTTPErrorMapper):
             errors_list = list(errors_list)
         logger.debug("GraphQL query errors: %s", errors_list)
 
-        messages = [
-            _extract_error_message(e.get("message") if isinstance(e, dict) else e)
-            for e in errors_list
-        ]
+        raw_messages = [e.get("message") if isinstance(e, dict) else e for e in errors_list]
+        messages = [_extract_error_message(m) for m in raw_messages]
+        api_text = "; ".join(t for t in (_message_text(m).strip() for m in raw_messages) if t)
         # A query error raised without an `errors` payload carries its text on the exception.
         detail = "; ".join(messages) if messages else _extract_error_message(exc)
 
@@ -223,6 +231,9 @@ class GraphQLErrorAdapter(BaseHTTPErrorMapper):
             message = UNAUTHORIZED_MESSAGE
         else:
             message = REFUSED_MESSAGE
+
+        if status < HTTPStatus.INTERNAL_SERVER_ERROR and api_text:
+            message = f"{message} The GraphQL API's error message: {api_text}"
 
         return UpstreamError(
             message=message,
