@@ -244,6 +244,31 @@ def test_stdlib_logs_export_through_exactly_one_handler(
         handler.shutdown()
 
 
+def test_exported_logs_carry_their_source_location(app, root_logger, log_exporter):
+    handler = OTELHandler(enable=True, log_level=logging.INFO)
+    handler.instrument_app(app)
+    try:
+        logging.getLogger("arcade.test").warning("located log")
+        expected_line = sys._getframe().f_lineno - 1
+        assert handler._logger_provider is not None
+        handler._logger_provider.force_flush()
+
+        [record] = [
+            log.log_record
+            for log in log_exporter.get_finished_logs()
+            if log.log_record.body == "located log"
+        ]
+        assert record.attributes is not None
+        assert record.attributes["code.file.path"] == __file__
+        assert (
+            record.attributes["code.function.name"]
+            == "test_exported_logs_carry_their_source_location"
+        )
+        assert record.attributes["code.line.number"] == expected_line
+    finally:
+        handler.shutdown()
+
+
 def test_existing_otel_log_handler_is_not_duplicated(
     app, root_logger, log_exporter, uninstrument_logging
 ):
