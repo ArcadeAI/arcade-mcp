@@ -13,6 +13,17 @@ from arcade_core.errors import (
 )
 from arcade_tdk.providers.http.error_adapter import BaseHTTPErrorMapper, HTTPErrorAdapter
 
+_FROZEN_EPOCH = 1_800_000_000
+_ADAPTER_DATETIME = "arcade_tdk.providers.http.error_adapter.datetime"
+
+
+class _FrozenDatetime(datetime):
+    """datetime whose now() is fixed, so reset-time tests don't depend on the clock."""
+
+    @classmethod
+    def now(cls, tz=None):
+        return datetime.fromtimestamp(_FROZEN_EPOCH, tz=tz)
+
 
 class TestBaseHTTPErrorMapper:
     """Test the base HTTP error mapper functionality."""
@@ -31,6 +42,19 @@ class TestBaseHTTPErrorMapper:
         headers = {"x-ratelimit-reset": "120"}
         result = self.mapper._parse_retry_ms(headers)
         assert result == 120_000
+
+    def test_parse_retry_ms_with_x_ratelimit_reset_unix_time(self):
+        """x-ratelimit-reset as a Unix time (GitHub style) is the time left, not seconds."""
+        headers = {"x-ratelimit-reset": str(_FROZEN_EPOCH + 60)}
+        with patch(_ADAPTER_DATETIME, _FrozenDatetime):
+            result = self.mapper._parse_retry_ms(headers)
+        assert result == 60_000
+
+    def test_parse_retry_ms_with_x_ratelimit_reset_unix_time_in_the_past(self):
+        """A reset time that has already passed means no wait."""
+        headers = {"x-ratelimit-reset": str(_FROZEN_EPOCH - 5)}
+        with patch(_ADAPTER_DATETIME, _FrozenDatetime):
+            assert self.mapper._parse_retry_ms(headers) == 0
 
     def test_parse_retry_ms_with_x_ratelimit_reset_ms(self):
         """Test parsing x-ratelimit-reset-ms header with milliseconds value."""
@@ -902,6 +926,39 @@ class TestHTTPErrorAdapter:
             "Retry after 120 second(s)."
         )
         assert result.developer_message == "403 Forbidden"
+
+    def test_httpx_403_rate_limit_with_only_unix_reset_time(self):
+        """A GitHub-style 403 whose only reset header is a Unix time waits until that time."""
+
+        class MockHTTPStatusError(Exception):
+            pass
+
+        mock_response = Mock()
+        mock_response.status_code = 403
+        mock_response.headers = {
+            "x-ratelimit-reset": str(_FROZEN_EPOCH + 60),
+            "x-ratelimit-remaining": "0",
+        }
+
+        mock_request = Mock()
+        mock_request.url = "https://api.github.com/search/issues"
+        mock_request.method = "GET"
+
+        mock_exc = MockHTTPStatusError("403 Forbidden")
+        mock_exc.response = mock_response
+        mock_exc.request = mock_request
+
+        with (
+            patch("httpx.HTTPStatusError", MockHTTPStatusError),
+            patch(_ADAPTER_DATETIME, _FrozenDatetime),
+        ):
+            result = self.adapter.from_exception(mock_exc)
+
+        assert isinstance(result, UpstreamRateLimitError)
+        assert result.retry_after_ms == 60_000
+        assert result.message == (
+            "Upstream HTTP request failed (Forbidden, client error). Retry after 60 second(s)."
+        )
 
     def test_requests_403_rate_limit_handling(self):
         """Test handling requests 403 rate limit with exhausted quota."""
