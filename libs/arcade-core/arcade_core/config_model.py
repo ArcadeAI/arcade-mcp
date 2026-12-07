@@ -1,6 +1,8 @@
+import contextlib
 import logging
 import os
 import subprocess
+import tempfile
 from datetime import datetime, timedelta
 from pathlib import Path
 from typing import Any, Literal
@@ -41,6 +43,31 @@ def selected_context() -> str | None:
 
 
 logger = logging.getLogger(__name__)
+
+
+def _write_owner_only(path: Path, content: str) -> None:
+    """Replace ``path`` with ``content`` without it ever being readable by others.
+
+    ``tempfile.mkstemp`` creates the file at mode 0600 before anything is
+    written to it, so there is no moment when the tokens sit in a file other
+    users can open. ``os.replace`` swaps in a new file rather than rewriting the
+    old one, so a handle someone opened on an earlier copy never sees later
+    tokens, and a failed write leaves the previous file intact.
+    """
+    fd, tmp_name = tempfile.mkstemp(prefix=f".{path.name}.", suffix=".tmp", dir=path.parent)
+    try:
+        with os.fdopen(fd, "w", encoding="utf-8") as f:
+            f.write(content)
+            f.flush()
+            # Some filesystems (network mounts, some tmpfs variants) don't
+            # support fsync; the replace below is still atomic.
+            with contextlib.suppress(OSError):
+                os.fsync(f.fileno())
+        os.replace(tmp_name, path)
+    except BaseException:
+        with contextlib.suppress(FileNotFoundError):
+            os.unlink(tmp_name)
+        raise
 
 
 def _set_windows_owner_acl(config_file_path: Path) -> None:
@@ -368,7 +395,7 @@ class Config(BaseConfig):
         """
         config_dir = Config.get_config_dir_path()
         if not config_dir.exists():
-            config_dir.mkdir(parents=True, exist_ok=True)
+            config_dir.mkdir(mode=0o700, parents=True, exist_ok=True)
 
     @classmethod
     def load_from_file(cls) -> "Config":
@@ -490,22 +517,18 @@ class Config(BaseConfig):
             **active.model_dump(exclude_none=True, mode="json"),
         }
         data = {"cloud": cloud}
-        config_file_path.write_text(yaml.dump(data, default_flow_style=False), encoding="utf-8")
+        _write_owner_only(config_file_path, yaml.dump(data, default_flow_style=False))
 
-        # Restrict the credentials file so only the current user can read it.
-        # - Unix:    chmod 600 (removes group/other access via file-mode bits).
-        # - Windows: icacls to strip inherited ACEs and grant only the current
-        #            user R/W access (see _set_windows_owner_acl for details).
-        # Failure is non-fatal: the file is still written, but a warning is
-        # logged so the user knows the permissions could not be tightened.
-        try:
-            if os.name == "nt":
+        # On Windows the file mode does not control who can read the file, so
+        # restrict its ACL instead (see _set_windows_owner_acl). Failure is
+        # non-fatal: the file is still written, but a warning is logged so the
+        # user knows the permissions could not be tightened.
+        if os.name == "nt":
+            try:
                 _set_windows_owner_acl(config_file_path)
-            else:
-                config_file_path.chmod(0o600)
-        except (OSError, subprocess.SubprocessError) as exc:
-            logger.warning(
-                "Unable to apply restrictive permissions to %s: %s",
-                config_file_path,
-                exc,
-            )
+            except (OSError, subprocess.SubprocessError) as exc:
+                logger.warning(
+                    "Unable to apply restrictive permissions to %s: %s",
+                    config_file_path,
+                    exc,
+                )
