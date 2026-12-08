@@ -733,14 +733,16 @@ def credentials_for(
         index = indexes.index_for(index_url)
     if index is not None and not _same_origin(url, index.url):
         index = None
-    username = None
+    username: str | None = None
     if index is not None:
-        found = userinfo(index.url)
-        if found is None and index.name:
-            found = env_credentials(index.name, env)
-        if found is not None and found[1]:
-            return found
-        username = found[0] if found else None
+        # As uv does: a user name and password from the URL, each filled in from
+        # UV_INDEX_<NAME>_USERNAME and _PASSWORD when the URL leaves it out.
+        from_url = userinfo(index.url) or ("", "")
+        from_env = (env_credentials(index.name, env) if index.name else None) or ("", "")
+        username = from_url[0] or from_env[0] or None
+        password = from_url[1] or from_env[1]
+        if password:
+            return username or "", password
     if index is None and index_url is None and is_pypi(url):
         return None
     found = netrc_credentials(url, env, home)
@@ -753,7 +755,8 @@ def credentials_for(
         token = run_uv(args, "", 30)
         if token.returncode == 0 and token.stdout.strip():
             return username or "__token__", token.stdout.strip()
-    return None
+    # A token in the user name, with no password: send it as it was configured.
+    return (username, "") if username else None
 
 
 def _same_origin(a: str, b: str) -> bool:

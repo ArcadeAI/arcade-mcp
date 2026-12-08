@@ -368,6 +368,17 @@ class TestDownloadCredentials:
 
         assert credentials_for(self.URL, None, indexes, {}, tmp_path, None) == ("ci", SECRET)
 
+    def test_a_token_in_the_url_user_name_is_sent(self, tmp_path: Path) -> None:
+        indexes = AuthorIndexes(uv=[Index(f"https://{SECRET}@pypi.acme.test/simple")])
+
+        assert credentials_for(self.URL, None, indexes, {}, tmp_path, None) == (SECRET, "")
+
+    def test_a_url_user_name_takes_its_password_from_uv_index_env(self, tmp_path: Path) -> None:
+        indexes = AuthorIndexes(uv=[Index("https://ci@pypi.acme.test/simple", name="acme")])
+        env = {"UV_INDEX_ACME_PASSWORD": SECRET}
+
+        assert credentials_for(self.URL, None, indexes, env, tmp_path, None) == ("ci", SECRET)
+
     def test_netrc_is_used(self, tmp_path: Path) -> None:
         write(tmp_path, {"netrc": f"machine pypi.acme.test login ci password {SECRET}\n"})
         (tmp_path / "netrc").chmod(0o600)
