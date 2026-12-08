@@ -276,7 +276,7 @@ class TestPrivate:
         assert ACME not in packed
         assert 'other = { git = "https://github.com/acme/other" }' in packed
         assert (project / "pyproject.toml").read_text() == UV_LOCK_PROJECT["pyproject.toml"]
-        assert files["srv/uv.lock"] == b"version = 1\n"
+        assert files["srv/uv.lock"] == (project / "uv.lock").read_bytes()
 
     def test_git_dependencies_are_left_for_the_runner(
         self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
