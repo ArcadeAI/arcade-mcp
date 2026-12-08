@@ -211,6 +211,29 @@ class TestAuthorIndexConfig:
             ("https://more.acme.test/simple", False),
         ]
 
+    def test_pip_index_url_in_the_environment_keeps_the_config_files_extra_indexes(
+        self, tmp_path: Path
+    ) -> None:
+        home = tmp_path / "home"
+        write(
+            home,
+            {
+                ".config/pip/pip.conf": (
+                    "[global]\nindex-url = https://file.test/simple\n"
+                    "extra-index-url = https://more.acme.test/simple\n"
+                )
+            },
+        )
+
+        indexes = load_author_indexes(
+            tmp_path, env={"PIP_INDEX_URL": "https://env.test/simple"}, home=home
+        )
+
+        assert [i.url for i in indexes.pip] == [
+            "https://env.test/simple",
+            "https://more.acme.test/simple",
+        ]
+
     def test_pip_extra_index_url_warns_about_dependency_confusion(self, tmp_path: Path) -> None:
         indexes = load_author_indexes(
             tmp_path, env={"PIP_EXTRA_INDEX_URL": "https://more.acme.test/simple"}, home=tmp_path
@@ -354,6 +377,29 @@ class TestDownloadCredentials:
         )
 
         assert found == ("ci", SECRET)
+
+    def test_uv_auth_is_asked_for_the_configured_user_name(self, tmp_path: Path) -> None:
+        indexes = AuthorIndexes(uv=[Index("https://pypi.acme.test/simple", name="acme")])
+        calls: list[list[str]] = []
+
+        def uv(args: list[str], stdin: str, timeout: int) -> subprocess.CompletedProcess[str]:
+            calls.append(args)
+            return subprocess.CompletedProcess(args, 0, f"{SECRET}\n", "")
+
+        found = credentials_for(
+            self.URL, None, indexes, {"UV_INDEX_ACME_USERNAME": "ci"}, tmp_path, uv
+        )
+
+        assert found == ("ci", SECRET)
+        assert calls == [["auth", "token", "https://pypi.acme.test/simple", "--username", "ci"]]
+
+    def test_uv_auth_without_a_user_name_uses_its_token_user(self, tmp_path: Path) -> None:
+        indexes = AuthorIndexes(uv=[Index("https://pypi.acme.test/simple", name="acme")])
+
+        def uv(args: list[str], stdin: str, timeout: int) -> subprocess.CompletedProcess[str]:
+            return subprocess.CompletedProcess(args, 0, SECRET, "")
+
+        assert credentials_for(self.URL, None, indexes, {}, tmp_path, uv) == ("__token__", SECRET)
 
     def test_credentials_never_go_to_another_host(self, tmp_path: Path) -> None:
         indexes = AuthorIndexes(uv=[Index(f"https://ci:{SECRET}@pypi.acme.test/simple")])

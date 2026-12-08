@@ -595,6 +595,36 @@ class TestStripping:
         assert "a.test" not in stripped
         assert "package = false" in stripped
 
+    def test_index_url_settings_go_too(self) -> None:
+        text = (
+            '[tool.uv]\nindex-url = "https://a.test/simple"\n'
+            'extra-index-url = ["https://b.test/simple"]\npackage = false\n\n'
+            '[tool.uv.pip]\nfind-links = ["https://c.test/wheels"]\ngenerate-hashes = true\n'
+        )
+
+        stripped = strip_uv_indexes(text)
+
+        assert "a.test" not in stripped and "b.test" not in stripped and "c.test" not in stripped
+        assert "package = false" in stripped and "generate-hashes = true" in stripped
+
+    def test_the_projects_uv_toml_loses_its_indexes_in_the_packed_copy(
+        self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        uv_toml = (
+            'index-url = "https://mirror.test/simple"\n\n'
+            '[[index]]\nname = "acme"\nurl = "https://pypi.acme.test/simple"\n\n'
+            "[sources]\nacme-billing = { index = \"acme\" }\n\n"
+            "[pip]\nextra-index-url = [\"https://b.test/simple\"]\n"
+        )
+        project = write(tmp_path / "srv", {**UV_LOCK_PROJECT, "uv.toml": uv_toml})
+
+        files = deploy(project, "private", FakeUv(export=LOCKED), monkeypatch=monkeypatch)
+
+        packed = files["srv/uv.toml"].decode()
+        for host in ("mirror.test", "pypi.acme.test", "b.test", "acme-billing"):
+            assert host not in packed
+        assert (project / "uv.toml").read_text() == uv_toml
+
     def test_a_form_it_cant_strip_is_refused_rather_than_packed(self) -> None:
         text = '[tool]\nuv = { index = [{ name = "acme", url = "https://a.test/simple" }] }\n'
 

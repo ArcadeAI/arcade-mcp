@@ -733,12 +733,14 @@ def credentials_for(
         index = indexes.index_for(index_url)
     if index is not None and not _same_origin(url, index.url):
         index = None
+    username = None
     if index is not None:
         found = userinfo(index.url)
         if found is None and index.name:
             found = env_credentials(index.name, env)
-        if found is not None:
+        if found is not None and found[1]:
             return found
+        username = found[0] if found else None
     if index is None and index_url is None and is_pypi(url):
         return None
     found = netrc_credentials(url, env, home)
@@ -746,9 +748,11 @@ def credentials_for(
         return found
     service = index.public_url if index is not None else index_url
     if service and run_uv is not None:
-        token = run_uv(["auth", "token", service], "", 30)
+        # uv's credential store keeps a token under ``__token__`` unless a user name is given.
+        args = ["auth", "token", service, *(["--username", username] if username else [])]
+        token = run_uv(args, "", 30)
         if token.returncode == 0 and token.stdout.strip():
-            return "__token__", token.stdout.strip()
+            return username or "__token__", token.stdout.strip()
     return None
 
 
@@ -788,19 +792,22 @@ def http_download(url: str, dest: Path, credentials: tuple[str, str] | None) -> 
 def packed_overrides(project_dir: Path, mode: BundleMode) -> dict[Path, str]:
     """The packed text of files bundling rewrites, keyed by resolved path.
 
-    pyproject.toml loses ``[[tool.uv.index]]`` and the ``[tool.uv.sources]`` entries that
-    use those indexes. requirements files lose their index options (``--index-url``,
-    ``--extra-index-url``, ``--find-links``, ``--no-index``): the runner sets its own.
+    pyproject.toml's ``[tool.uv]`` and the project's uv.toml lose their indexes
+    (``index``, ``index-url``, ``extra-index-url``, ``find-links``, also under ``pip``)
+    and the ``sources`` entries that use those indexes. requirements files lose their index
+    options (``--index-url``, ``--extra-index-url``, ``--find-links``, ``--no-index``): the
+    runner sets its own.
     """
     if mode == "off":
         return {}
     overrides: dict[Path, str] = {}
-    pyproject = (project_dir / "pyproject.toml").resolve()
-    if pyproject.is_file():
-        text = pyproject.read_text(encoding="utf-8-sig")
-        stripped = strip_uv_indexes(text)
-        if stripped != text:
-            overrides[pyproject] = stripped
+    for name, prefix in (("pyproject.toml", "tool.uv"), ("uv.toml", "")):
+        path = (project_dir / name).resolve()
+        if path.is_file():
+            text = path.read_text(encoding="utf-8-sig")
+            stripped = strip_uv_indexes(text, prefix=prefix, file=name)
+            if stripped != text:
+                overrides[path] = stripped
     for path in requirements_files(project_dir):
         text = path.read_text(encoding="utf-8-sig")
         stripped = strip_index_options(text)
@@ -818,32 +825,40 @@ def strip_index_options(text: str) -> str:
 
 
 _HEADER = re.compile(r"^\s*\[\[?\s*([^\]]+?)\s*\]\]?\s*(#.*)?$")
+# uv settings that name an index, at the top of the uv settings or under ``pip``.
+_INDEX_KEYS = ("index-url", "extra-index-url", "find-links")
 
 
-def strip_uv_indexes(text: str) -> str:
-    """pyproject.toml without its uv indexes and the sources that use them.
+def strip_uv_indexes(text: str, *, prefix: str = "tool.uv", file: str = "pyproject.toml") -> str:
+    """uv settings without their indexes, and without the sources that use them.
 
-    Handles ``[[tool.uv.index]]`` tables, an ``index = [...]`` key under ``[tool.uv]``,
-    and ``[tool.uv.sources]`` entries written as a key or as their own table. Refuses
-    when anything is left that it couldn't remove, rather than pack it.
+    ``prefix`` is where the uv settings sit: ``tool.uv`` in pyproject.toml, the top level
+    in uv.toml. Handles ``[[index]]`` tables, an ``index = [...]`` key, the
+    ``index-url``, ``extra-index-url`` and ``find-links`` keys (also under ``pip``), and
+    ``sources`` entries written as a key or as their own table. Refuses when anything is
+    left that it couldn't remove, rather than pack it.
     """
     try:
         document = _loads_toml(text)
     except Exception:
         return text
-    tool_uv = document.get("tool", {}).get("uv", {})
+    settings = _settings(document, prefix)
+    if not _names_an_index(settings):
+        return text
     names = {
         str(entry.get("name"))
-        for entry in tool_uv.get("index") or []
+        for entry in settings.get("index") or []
         if isinstance(entry, dict) and entry.get("name")
     }
-    if not tool_uv.get("index"):
-        return text
     using = {
         canonicalize_name(str(package))
-        for package, spec in (tool_uv.get("sources") or {}).items()
+        for package, spec in (settings.get("sources") or {}).items()
         if _source_uses(spec, names)
     }
+    root = prefix
+    pip = f"{prefix}.pip" if prefix else "pip"
+    index_table = f"{prefix}.index" if prefix else "index"
+    sources = f"{prefix}.sources" if prefix else "sources"
 
     out: list[str] = []
     table = ""
@@ -857,9 +872,9 @@ def strip_uv_indexes(text: str) -> str:
         if header and not line.lstrip().startswith(("'", '"')):
             table = header.group(1).replace(" ", "")
             is_array = line.lstrip().startswith("[[")
-            skipping_table = (is_array and table == "tool.uv.index") or (
-                table.startswith("tool.uv.sources.")
-                and canonicalize_name(table.removeprefix("tool.uv.sources.").strip("\"'")) in using
+            skipping_table = (is_array and table == index_table) or (
+                table.startswith(f"{sources}.")
+                and canonicalize_name(table.removeprefix(f"{sources}.").strip("\"'")) in using
             )
             if skipping_table:
                 continue
@@ -868,8 +883,10 @@ def strip_uv_indexes(text: str) -> str:
         key = re.match(r"^\s*([A-Za-z0-9_.\"'-]+)\s*=", line)
         if key and not header:
             name = key.group(1).strip("\"'")
-            drop = (table == "tool.uv" and name == "index") or (
-                table == "tool.uv.sources" and canonicalize_name(name) in using
+            drop = (
+                (table == root and name in ("index", *_INDEX_KEYS))
+                or (table == pip and name in _INDEX_KEYS)
+                or (table == sources and canonicalize_name(name) in using)
             )
             if drop:
                 skipping_value = _depth(line)
@@ -878,25 +895,41 @@ def strip_uv_indexes(text: str) -> str:
     stripped = "".join(out)
 
     try:
-        after = _loads_toml(stripped).get("tool", {}).get("uv", {})
+        after = _settings(_loads_toml(stripped), prefix)
     except Exception as e:
         raise ProjectCheckError(
-            f"pyproject.toml: removing [tool.uv.index] from the packed copy failed ({e}). Move "
-            "the index config to uv.toml or your user uv config, and deploy again."
+            f"{file}: removing the uv index config from the packed copy failed ({e}). Move "
+            "it to your user uv config, and deploy again."
         ) from e
     left = [
         package
         for package, spec in (after.get("sources") or {}).items()
         if _source_uses(spec, names)
     ]
-    if after.get("index") or left:
+    if _names_an_index(after) or left:
         raise ProjectCheckError(
-            "pyproject.toml: couldn't remove the uv index config from the packed copy "
-            f"({', '.join(left) or '[tool.uv.index]'}). Write [[tool.uv.index]] tables and "
-            'one `name = { index = "..." }` line per [tool.uv.sources] entry, or move the '
-            "index config to uv.toml outside the project."
+            f"{file}: couldn't remove the uv index config from the packed copy "
+            f"({', '.join(left) or 'index settings'}). Write each index as its own [[index]] "
+            'table, one `name = { index = "..." }` line per sources entry, and each setting '
+            "on its own line, or move the index config to your user uv config."
         )
     return stripped
+
+
+def _settings(document: dict[str, Any], prefix: str) -> dict[str, Any]:
+    settings: Any = document
+    for part in prefix.split(".") if prefix else []:
+        settings = settings.get(part, {}) if isinstance(settings, dict) else {}
+    return settings if isinstance(settings, dict) else {}
+
+
+def _names_an_index(settings: dict[str, Any]) -> bool:
+    pip: dict[str, Any] = settings["pip"] if isinstance(settings.get("pip"), dict) else {}
+    return bool(
+        settings.get("index")
+        or any(settings.get(key) for key in _INDEX_KEYS)
+        or any(pip.get(key) for key in _INDEX_KEYS)
+    )
 
 
 def _depth(line: str) -> int:

@@ -305,8 +305,15 @@ def load_author_indexes(
         )
     for entry in env.get("PIP_EXTRA_INDEX_URL", "").split():
         indexes.pip.append(Index(entry, source="PIP_EXTRA_INDEX_URL"))
-    if not env.get("PIP_INDEX_URL"):
-        indexes.pip.extend(_pip_config_indexes(env, home, extra=not env.get("PIP_EXTRA_INDEX_URL")))
+    # As pip does, each variable overrides only its own setting from the config files.
+    indexes.pip.extend(
+        _pip_config_indexes(
+            env,
+            home,
+            main=not env.get("PIP_INDEX_URL"),
+            extra=not env.get("PIP_EXTRA_INDEX_URL"),
+        )
+    )
     return indexes
 
 
@@ -357,7 +364,9 @@ def _uv_config_files(root: Path, env: Mapping[str, str], home: Path) -> list[Pat
     return [path for path in files if path.is_file()]
 
 
-def _pip_config_indexes(env: Mapping[str, str], home: Path, *, extra: bool) -> list[Index]:
+def _pip_config_indexes(
+    env: Mapping[str, str], home: Path, *, main: bool = True, extra: bool = True
+) -> list[Index]:
     """index-url and extra-index-url from pip's config files, the last file winning."""
     if env.get("PIP_CONFIG_FILE") == os.devnull:
         return []
@@ -379,7 +388,7 @@ def _pip_config_indexes(env: Mapping[str, str], home: Path, *, extra: bool) -> l
         with contextlib.suppress(configparser.Error, OSError, UnicodeDecodeError):
             parser.read(path, encoding="utf-8")
             for section in ("global", "install", "download"):
-                if parser.has_option(section, "index-url"):
+                if main and parser.has_option(section, "index-url"):
                     index = Index(
                         parser.get(section, "index-url").strip(), default=True, source=str(path)
                     )
