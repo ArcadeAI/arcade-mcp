@@ -3,12 +3,17 @@
 Read from ``[tool.arcade.deploy]`` in pyproject.toml, else from ``[deploy]`` in an
 ``arcade.toml`` beside the server, for projects with only a requirements.txt. Most servers
 need none: the start command, port and path are detected. An Arcade server uses only
-``environment``, ``secrets`` and ``apt_packages`` (see ``deploy_arcade``).
+``environment``, ``secrets``, ``apt_packages`` and ``bundle_dependencies`` (see
+``deploy_arcade``).
 
 The CLI is the only parser of this config. It sends the start command, environment,
 secrets and OAuth client in the deploy request, and writes the runner's share
 (``api_key``, ``path``, ``apt_packages``) to ``.arcade/deploy.json`` in the bundle, so the
 runner never reads the author's files.
+
+``bundle_dependencies`` (``off``, ``private`` or ``all``) has the CLI upload the server's
+Python dependencies as wheels inside the bundle (see ``deploy_bundle``); the
+``--bundle-dependencies`` flag overrides it.
 
 ``apt_packages`` names Debian packages the runner installs for the server's native
 libraries. The CLI checks the names only: it doesn't contact Debian or look at the
@@ -106,6 +111,8 @@ class DeployConfig(BaseModel):
     oauth_client: OAuthClient | None = None
     path: str | None = None
     apt_packages: list[str] = Field(default_factory=list)
+    # Bundle dependencies as wheels for the runner (see deploy_bundle). None means off.
+    bundle_dependencies: Literal["off", "private", "all"] | None = None
 
     _source: Literal["pyproject.toml", "arcade.toml"] | None = PrivateAttr(default=None)
 
@@ -142,8 +149,7 @@ def _check_names(config: DeployConfig) -> None:
             raise ValueError(f"{name!r} isn't a valid environment variable name.")
     for name in reserved_names(deployed):
         raise ValueError(
-            f"{name} is reserved for the deployment runtime; declare the value under "
-            "another name."
+            f"{name} is reserved for the deployment runtime; declare the value under another name."
         )
     both = sorted(set(config.environment) & set(config.secrets))
     if both:
