@@ -19,6 +19,7 @@ import contextlib
 import logging
 import os
 import uuid
+from contextvars import ContextVar
 from typing import Any, Callable, ClassVar, cast
 from urllib.parse import quote, urlparse, urlunparse
 
@@ -150,6 +151,10 @@ logger = logging.getLogger("arcade.mcp")
 # Reserved JSON-RPC error code for insufficient OAuth scope.
 # The HTTP transport inspects this code to convert the response to HTTP 403.
 INSUFFICIENT_SCOPE_ERROR_CODE = -32043
+
+# Set while a tool runs, so a tool it calls (``context.tools.call_raw``) knows
+# the active span belongs to its caller and records its error on its own span.
+_tool_run_active: ContextVar[bool] = ContextVar("arcade_tool_run_active", default=False)
 
 
 def _build_arcade_error_meta(error: ToolCallError) -> dict[str, Any]:
@@ -1686,17 +1691,39 @@ class MCPServer:
                 )
                 mctx.set_tool_context(tool_context)
 
+            # A server-generated ID links the span, the WARNING line and the
+            # DEBUG lines holding the full text. The JSON-RPC request ID is not
+            # used because the client writes it.
+            execution_id = uuid.uuid4().hex
+            # The active span belongs to the calling tool when this call is
+            # nested, so the nested run gets its own span for its error metadata.
+            nested_run = _tool_run_active.get()
+            run_active_token = _tool_run_active.set(True)
             try:
                 invocation_context._request_ui = request_ui
-                # Execute tool
-                result = await ToolExecutor.run(
-                    func=tool.tool,
-                    definition=tool.definition,
-                    input_model=tool.input_model,
-                    output_model=tool.output_model,
-                    context=mctx if mctx is not None else tool_context,
-                    **input_params,
-                )
+                with (
+                    trace.get_tracer(__name__).start_as_current_span("RunTool")
+                    if nested_run
+                    else contextlib.nullcontext()
+                ) as run_span:
+                    if run_span is not None:
+                        run_span.set_attribute("tool_name", tool_name)
+                    result = await ToolExecutor.run(
+                        func=tool.tool,
+                        definition=tool.definition,
+                        input_model=tool.input_model,
+                        output_model=tool.output_model,
+                        context=mctx if mctx is not None else tool_context,
+                        **input_params,
+                    )
+                    if run_span is not None and result.value is None and result.error:
+                        self._record_tool_error_span_attributes(
+                            result.error,
+                            tool,
+                            input_params,
+                            execution_id=execution_id,
+                            span=run_span,
+                        )
             except MissingClientCapabilities as missing:
                 if not owns_elicitation:
                     raise
@@ -1708,6 +1735,7 @@ class MCPServer:
                     raise
                 return JSONRPCResponse(id=message.id, result=CallToolResult(**pending.result))
             finally:
+                _tool_run_active.reset(run_active_token)
                 invocation_context._request_ui = saved_ui
                 # Restore the original tool context to prevent context leakage to parent tools in the case of tool chaining.
                 if mctx is not None and saved_tool_context is not None:
@@ -1752,13 +1780,10 @@ class MCPServer:
                     error_text = error.message
                     if error.additional_prompt_content:
                         error_text += f"\n\n{error.additional_prompt_content}"
-                    # A server-generated ID links the span, the WARNING line and
-                    # the DEBUG lines holding the full text. The JSON-RPC request
-                    # ID is not used because the client writes it.
-                    execution_id = uuid.uuid4().hex
-                    self._record_tool_error_span_attributes(
-                        error, tool, input_params, execution_id=execution_id
-                    )
+                    if not nested_run:
+                        self._record_tool_error_span_attributes(
+                            error, tool, input_params, execution_id=execution_id
+                        )
                     error_text = augment_error_message_for_debug(
                         error_text,
                         error.developer_message,
@@ -1858,9 +1883,9 @@ class MCPServer:
             )
 
     @staticmethod
-    def _parameter_names(tool: MaterializedTool | None) -> list[str]:
+    def _parameter_names(tool: MaterializedTool | None) -> list[str] | None:
         if tool is None:
-            return []
+            return None
         return [p.name for p in tool.definition.input.parameters]
 
     def _log_tool_call_error(
@@ -2848,20 +2873,24 @@ class MCPServer:
         # The tools/call request's span has ended by the time a background task
         # finishes, so the run gets its own span (like the worker's RunTool) to
         # carry the error metadata and the ID that links it to the logs.
-        with trace.get_tracer(__name__).start_as_current_span("RunTool") as span:
-            span.set_attribute("tool_name", tool_name)
-            result = await ToolExecutor.run(
-                func=tool.tool,
-                definition=tool.definition,
-                input_model=tool.input_model,
-                output_model=tool.output_model,
-                context=mctx if mctx is not None else tool_context,
-                **arguments,
-            )
-            if result.value is None and result.error is not None:
-                self._record_tool_error_span_attributes(
-                    result.error, tool, arguments, execution_id=execution_id, span=span
+        run_active_token = _tool_run_active.set(True)
+        try:
+            with trace.get_tracer(__name__).start_as_current_span("RunTool") as span:
+                span.set_attribute("tool_name", tool_name)
+                result = await ToolExecutor.run(
+                    func=tool.tool,
+                    definition=tool.definition,
+                    input_model=tool.input_model,
+                    output_model=tool.output_model,
+                    context=mctx if mctx is not None else tool_context,
+                    **arguments,
                 )
+                if result.value is None and result.error is not None:
+                    self._record_tool_error_span_attributes(
+                        result.error, tool, arguments, execution_id=execution_id, span=span
+                    )
+        finally:
+            _tool_run_active.reset(run_active_token)
 
         if result.external is not None and result.error is None:
             return CallToolResult(**result.external)

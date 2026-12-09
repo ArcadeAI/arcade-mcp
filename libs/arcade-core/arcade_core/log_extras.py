@@ -32,7 +32,7 @@ def build_tool_error_log_extra(
     toolkit_name: str | None = None,
     toolkit_version: str | None = None,
     inputs: Mapping[str, Any] | None = None,
-    parameter_names: Sequence[str] = (),
+    parameter_names: Sequence[str] | None = None,
     **additional: Any,
 ) -> dict[str, Any]:
     """Build the structured ``extra`` dict for a failed-tool-call WARNING log.
@@ -50,7 +50,8 @@ def build_tool_error_log_extra(
         toolkit_version: Optional resolved toolkit version.
         inputs: Optional tool inputs. Only their shape (``tool_inputs_shape``)
             is logged, never the values.
-        parameter_names: The tool's declared parameter names, in order.
+        parameter_names: The tool's declared parameter names, in order, or
+            ``None`` when unknown.
         **additional: Caller-specific extras (e.g. ``execution_id``). Cannot
             override canonical fields.
 
@@ -170,7 +171,7 @@ def _value_shape(value: Any) -> str:
 
 
 def describe_inputs_shape(
-    inputs: Mapping[str, Any] | None, parameter_names: Sequence[str] = ()
+    inputs: Mapping[str, Any] | None, parameter_names: Sequence[str] | None = None
 ) -> str:
     """Describe each declared input by type, format and size, never its value.
 
@@ -183,7 +184,7 @@ def describe_inputs_shape(
     """
     if not inputs:
         return ""
-    declared = set(parameter_names)
+    declared = set(parameter_names or ())
     names = sorted(name for name in declared if name in inputs)
     parts = [f"{name}={_value_shape(inputs[name])}" for name in names[:_MAX_NAMED_INPUTS]]
     other = len(names[_MAX_NAMED_INPUTS:]) + sum(1 for key in inputs if key not in declared)
@@ -199,7 +200,7 @@ _VALIDATION_ENTRY = re.compile(r"^(?P<loc>.+)\[[A-Za-z0-9_]+\]$")
 def _validation_details(
     error: ToolCallError,
     inputs: Mapping[str, Any] | None,
-    parameter_names: Sequence[str],
+    parameter_names: Sequence[str] | None,
 ) -> list[str]:
     """Name the declared parameters that failed input validation.
 
@@ -209,8 +210,12 @@ def _validation_details(
     written; a failure on an undeclared key is reported without its name.
     Only the top-level parameter is named; deeper ``loc`` parts can be keys
     the caller sent, so a nested failure is only flagged.
+
+    ``parameter_names=None`` means the declared parameters are unknown, so
+    nothing is reported; an empty sequence means the tool declares none, so
+    any named failure is on an unexpected parameter.
     """
-    if error.kind != ErrorKind.TOOL_RUNTIME_BAD_INPUT_VALUE or not parameter_names:
+    if error.kind != ErrorKind.TOOL_RUNTIME_BAD_INPUT_VALUE or parameter_names is None:
         return []
     # ``with_context`` prefixes the text: ``[TOOL_RUNTIME_BAD_INPUT_VALUE]
     # ToolInputError during execution of tool 'x': Pydantic validation failed: ...``
@@ -246,7 +251,7 @@ def format_tool_error_summary(
     error: ToolCallError,
     *,
     inputs: Mapping[str, Any] | None = None,
-    parameter_names: Sequence[str] = (),
+    parameter_names: Sequence[str] | None = None,
 ) -> str:
     """Render a one-line, text-free summary of a tool error.
 
@@ -276,7 +281,7 @@ def build_tool_error_span_attributes(
     error: ToolCallError,
     *,
     inputs: Mapping[str, Any] | None = None,
-    parameter_names: Sequence[str] = (),
+    parameter_names: Sequence[str] | None = None,
     execution_id: str | None = None,
 ) -> dict[str, str | int | bool]:
     """Build stable span attributes for failed tool-call diagnostics.

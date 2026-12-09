@@ -309,6 +309,19 @@ def test_summary_reports_undeclared_validation_failures_without_names():
     assert summary == ("TOOL_RUNTIME_BAD_INPUT_VALUE (HTTP 400): an unexpected parameter was sent")
 
 
+def test_summary_reports_unexpected_parameter_for_tool_without_inputs():
+    """A tool that declares no inputs (context only) still says an unexpected
+    parameter was sent; only unknown declarations (None) skip the details."""
+    err = _input_err("Pydantic validation failed: jane_doe_ssn[extra_forbidden]")
+    inputs = {"jane_doe_ssn": "123-45-6789"}
+    assert format_tool_error_summary(err, inputs=inputs, parameter_names=[]) == (
+        "TOOL_RUNTIME_BAD_INPUT_VALUE (HTTP 400): an unexpected parameter was sent"
+    )
+    assert (
+        format_tool_error_summary(err, inputs=inputs) == "TOOL_RUNTIME_BAD_INPUT_VALUE (HTTP 400)"
+    )
+
+
 def test_summary_validation_details_only_for_bad_input_kind():
     err = _err(developer_message="Pydantic validation failed: limit[int_parsing]")
     assert format_tool_error_summary(err, parameter_names=["limit"]) == (
