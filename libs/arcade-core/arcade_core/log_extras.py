@@ -98,10 +98,12 @@ def _http_status(error: ToolCallError) -> int | None:
 
 # Formats are only recognized in short strings, which also bounds the regex work.
 _FORMAT_MAX_LENGTH = 256
+# ``url`` is checked before ``email`` so a URL holding ``@`` (userinfo, an
+# ``@handle`` path, an email query parameter) still reads as a URL.
 _STRING_FORMATS = (
+    ("url", re.compile(r"[A-Za-z][A-Za-z0-9+.-]*://\S+")),
     ("email", re.compile(r"[^@\s]+@[^@\s]+\.[^@\s]+")),
     ("uuid", re.compile(r"[0-9a-fA-F]{8}-(?:[0-9a-fA-F]{4}-){3}[0-9a-fA-F]{12}")),
-    ("url", re.compile(r"[A-Za-z][A-Za-z0-9+.-]*://\S+")),
     (
         "datetime",
         re.compile(r"\d{4}-\d{2}-\d{2}[T ]\d{2}:\d{2}(?::\d{2}(?:\.\d+)?)?(?:Z|[+-]\d{2}:?\d{2})?"),
