@@ -3,12 +3,17 @@ import traceback
 from collections.abc import Callable
 from typing import Any
 
-from pydantic import BaseModel, ValidationError
+from pydantic import BaseModel, TypeAdapter, ValidationError
 
 from arcade_core.errors import (
     ToolInputError,
     ToolOutputError,
     ToolRuntimeError,
+)
+from arcade_core.mcp_content import (
+    MCPContent,
+    convert_content_to_structured_content,
+    convert_to_mcp_content,
 )
 from arcade_core.output import output_factory
 from arcade_core.schema import (
@@ -17,6 +22,9 @@ from arcade_core.schema import (
     ToolContext,
     ToolDefinition,
 )
+from arcade_core.tool_result import ToolResult
+
+_CONTENT_BLOCKS = TypeAdapter(list[MCPContent])
 
 
 class ToolExecutor:
@@ -61,11 +69,16 @@ class ToolExecutor:
             else:
                 results = await asyncio.to_thread(func, **func_args)
 
+            content = None
+            if isinstance(results, ToolResult):
+                content = results.content
+                results = results.value
+
             # serialize the output model
             output = await ToolExecutor._serialize_output(output_model, results)
 
             # return the output
-            return output_factory.success(data=output, logs=tool_call_logs)
+            return ToolExecutor._success(output, content, tool_call_logs)
 
         except ToolRuntimeError as e:
             e.with_context(func.__name__)
@@ -88,6 +101,53 @@ class ToolExecutor:
                 developer_message=str(e),
                 stacktrace=traceback.format_exc(),
             )
+
+    @staticmethod
+    def _success(
+        output: BaseModel, content: list[Any] | None, logs: list[ToolCallLog]
+    ) -> ToolCallOutput:
+        """
+        Build the success output; a ToolResult's content adds the MCP result as `external`.
+        """
+        try:
+            tool_output = output_factory.success(data=output, logs=logs)
+        except ToolRuntimeError:
+            raise
+        except Exception as e:
+            # Output that passed validation can still fail in a serializer or
+            # computed field, whose message and traceback may hold the value.
+            raise ToolOutputError(
+                message="Failed to serialize tool output",
+                developer_message=f"Output serializer raised {type(e).__name__}",
+            ) from None
+        if content:
+            tool_output.external = ToolExecutor._mcp_result(content, tool_output.value)
+        return tool_output
+
+    @staticmethod
+    def _mcp_result(content: list[Any], value: Any) -> dict[str, Any]:
+        """
+        Build the MCP tool result for a ToolResult: its blocks, then the value as JSON text.
+        """
+        try:
+            blocks = _CONTENT_BLOCKS.validate_python(content)
+        except ValidationError as e:
+            raise ToolOutputError(
+                message="Failed to serialize tool output",
+                developer_message="ToolResult content must be MCP content blocks: "
+                f"{[error['loc'] for error in e.errors()]}",
+            ) from None  # the chained error would repeat the rejected content
+        result = {
+            "content": [
+                block.model_dump(mode="json", by_alias=True, exclude_none=True)
+                for block in [*blocks, *convert_to_mcp_content(value)]
+            ],
+            "isError": False,
+        }
+        structured = convert_content_to_structured_content(value)
+        if structured is not None:
+            result["structuredContent"] = structured
+        return result
 
     @staticmethod
     async def _serialize_input(input_model: type[BaseModel], **kwargs: Any) -> BaseModel:
@@ -155,10 +215,98 @@ class ToolExecutor:
             output = output_model(**{"result": results})
 
         except ValidationError as e:
+            # str(e) and the chained error repeat the rejected value, so report
+            # only where validation failed and why.
             raise ToolOutputError(
                 message="Failed to serialize tool output",
-                developer_message=f"Validation error occurred while serializing tool output: {e!s}. "
+                developer_message="Validation error occurred while serializing tool output: "
+                f"{_error_locations(e, output_model)}. "
                 f"Please ensure the tool's output matches the expected schema.",
-            ) from e
+            ) from None
+
+        except ToolRuntimeError:
+            # A validator raising a tool error carries the author's guidance,
+            # the same as when it is raised from the tool body.
+            raise
+
+        except Exception as e:
+            # A validator that raises anything other than ValueError or
+            # AssertionError escapes Pydantic unwrapped. Its message (a KeyError's
+            # is the key) and traceback may hold the output value, so surface
+            # only its type, as the input side does.
+            raise ToolOutputError(
+                message="Failed to serialize tool output",
+                developer_message=f"Output validator raised {type(e).__name__}",
+            ) from None
 
         return output
+
+
+def _error_locations(error: ValidationError, model: type[BaseModel]) -> str:
+    """Summarize a validation error as ``location[type]`` entries, without values.
+
+    Pydantic's message, ``input`` and ``ctx`` can repeat the rejected value, so
+    they are left out. The location can hold data too: a dict key (or int key)
+    from the validated value lands in it. So a location part is shown only when
+    it is a field name or alias declared in ``model``'s schema, which is already
+    public in the tool definition. Anything else, list indexes included, is
+    shown as ``*``. Repeated entries are shown once.
+
+    This runs while the ValidationError is being handled, so an exception here
+    would carry it (and the rejected value) as its context. Any failure gives a
+    fixed placeholder instead.
+    """
+    try:
+        declared = _declared_names(model)
+        entries = [
+            (
+                ".".join(p if isinstance(p, str) and p in declared else "*" for p in err["loc"])
+                or "<root>"
+            )
+            + f"[{err['type']}]"
+            for err in error.errors()
+        ]
+        return "; ".join(dict.fromkeys(entries))
+    except Exception:
+        return "<unavailable>"
+
+
+def _declared_names(model: type[BaseModel]) -> set[str]:
+    """Collect every field name and string alias declared anywhere in ``model``."""
+    names: set[str] = set()
+    seen: set[int] = set()
+    nodes: list[Any] = [getattr(model, "__pydantic_core_schema__", None)]
+    while nodes:
+        node = nodes.pop()
+        if isinstance(node, (dict, list, tuple)):
+            if id(node) in seen:
+                continue
+            seen.add(id(node))
+        if isinstance(node, dict):
+            kind, fields = node.get("type"), node.get("fields")
+            if not isinstance(kind, str):
+                kind = None
+            if kind in ("model-fields", "typed-dict") and isinstance(fields, dict):
+                field_items = list(fields.items())
+            elif kind == "dataclass-args" and isinstance(fields, list):
+                field_items = [(f.get("name"), f) for f in fields if isinstance(f, dict)]
+            else:
+                field_items = []
+            for name, field in field_items:
+                names.update(_strings(name))
+                if isinstance(field, dict):
+                    # A str alias, or AliasChoices/AliasPath as lists of str and int.
+                    names.update(_strings(field.get("validation_alias")))
+            nodes.extend(node.values())
+        elif isinstance(node, (list, tuple)):
+            nodes.extend(node)
+    return names
+
+
+def _strings(value: Any) -> list[str]:
+    """The str in ``value``, or in a (nested) list of them; ints are list indexes."""
+    if isinstance(value, str):
+        return [value]
+    if isinstance(value, list):
+        return [s for item in value for s in _strings(item)]
+    return []
