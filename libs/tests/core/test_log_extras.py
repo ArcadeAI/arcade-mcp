@@ -4,6 +4,8 @@ Locks the Datadog-facet contract shared by the MCP and worker transports.
 Field names are load-bearing for dashboards.
 """
 
+import time
+
 import pytest
 from arcade_core.errors import ErrorKind
 from arcade_core.log_extras import (
@@ -232,6 +234,8 @@ def test_inputs_shape_uses_engine_words_and_never_values():
         ("2026-11-24", "string(date)"),
         ("not an email", "string(12)"),
         ("a" * 300 + "@example.com", "string(312)"),
+        ("jane@example.com/profile", "string(24)"),
+        ("jane@localhost", "string(14)"),
         (["jane@example.com"], "list(1, email)"),
         (["a", "b"], "list(2, string)"),
         ([1, 2.5], "list(2, number)"),
@@ -242,6 +246,23 @@ def test_inputs_shape_uses_engine_words_and_never_values():
 )
 def test_inputs_shape_formats(value, expected):
     assert describe_inputs_shape({"v": value}, ["v"]) == f"v={expected}"
+
+
+def test_inputs_shape_reads_at_most_50_list_items():
+    # Like the Engine (shapeMaxListScan), only the first 50 items set the shared shape.
+    assert describe_inputs_shape({"v": ["jane@example.com"] * 50 + [1]}, ["v"]) == (
+        "v=list(51, email)"
+    )
+    assert describe_inputs_shape({"v": ["jane@example.com"] * 49 + [1]}, ["v"]) == "v=list(50)"
+
+
+def test_inputs_shape_stays_fast_on_crafted_strings():
+    # Strings built to make a loose email pattern backtrack, sent where a string is expected.
+    crafted = "a@" + "." * 253 + "@"
+    start = time.perf_counter()
+    shape = describe_inputs_shape({"v": [crafted] * 10_000}, ["v"])
+    assert time.perf_counter() - start < 0.05
+    assert shape == "v=list(10000, string)"
 
 
 def test_inputs_shape_names_at_most_20_inputs():

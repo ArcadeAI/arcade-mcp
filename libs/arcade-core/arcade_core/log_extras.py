@@ -13,6 +13,7 @@ only; callers still return it to the caller of the tool.
 
 from __future__ import annotations
 
+import itertools
 import re
 from collections.abc import Mapping, Sequence
 from typing import Any
@@ -102,7 +103,9 @@ _FORMAT_MAX_LENGTH = 256
 # ``@handle`` path, an email query parameter) still reads as a URL.
 _STRING_FORMATS = (
     ("url", re.compile(r"[A-Za-z][A-Za-z0-9+.-]*://\S+")),
-    ("email", re.compile(r"[^@\s]+@[^@\s]+\.[^@\s]+")),
+    # The Engine's pattern. Its strict domain part keeps the match linear on
+    # crafted strings, where a looser ``[^@\s]+`` domain backtracks.
+    ("email", re.compile(r"[^@\s/]+@[A-Za-z0-9-]+(?:\.[A-Za-z0-9-]+)*\.[A-Za-z]{2,}")),
     ("uuid", re.compile(r"[0-9a-fA-F]{8}-(?:[0-9a-fA-F]{4}-){3}[0-9a-fA-F]{12}")),
     (
         "datetime",
@@ -111,6 +114,9 @@ _STRING_FORMATS = (
     ("date", re.compile(r"\d{4}-\d{2}-\d{2}")),
 )
 _MAX_NAMED_INPUTS = 20
+# Only the first 50 list items set a list's shared item shape, as in the
+# Engine (``shapeMaxListScan``). This bounds the work on a long list.
+_MAX_LIST_SCAN = 50
 
 
 def _string_format(value: str) -> str | None:
@@ -134,9 +140,9 @@ def _item_shape(value: Any) -> str:
 
 
 def _common_item_shape(items: Sequence[Any]) -> str | None:
-    """The shape all items share, or ``None``; stops at the first mismatch."""
+    """The shape the first 50 items share, or ``None``; stops at the first mismatch."""
     shape: str | None = None
-    for item in items:
+    for item in itertools.islice(items, _MAX_LIST_SCAN):
         item_shape = _item_shape(item)
         if shape is not None and item_shape != shape:
             return None
