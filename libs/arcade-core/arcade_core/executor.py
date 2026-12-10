@@ -5,6 +5,7 @@ from typing import Any
 
 from pydantic import BaseModel, TypeAdapter, ValidationError
 
+from arcade_core.catalog import is_typeddict_model
 from arcade_core.errors import (
     ToolInputError,
     ToolOutputError,
@@ -57,7 +58,7 @@ class ToolExecutor:
             inputs = await ToolExecutor._serialize_input(input_model, **kwargs)
 
             # prepare the arguments for the function call
-            func_args = inputs.model_dump()
+            func_args = ToolExecutor._build_func_args(inputs)
 
             # inject ToolContext, if the target function supports it
             if definition.input.tool_context_parameter_name is not None:
@@ -101,6 +102,22 @@ class ToolExecutor:
                 developer_message=str(e),
                 stacktrace=traceback.format_exc(),
             )
+
+    @staticmethod
+    def _build_func_args(inputs: BaseModel) -> dict[str, Any]:
+        """
+        Dump the validated inputs, keeping BaseModel arguments as model instances.
+
+        TypedDict arguments are validated through generated models, so those are
+        still dumped to the plain dicts the tool expects.
+        """
+        func_args = inputs.model_dump()
+        for name in func_args:
+            value = getattr(inputs, name)
+            items = value if isinstance(value, list) else [value]
+            if any(isinstance(i, BaseModel) and not is_typeddict_model(i) for i in items):
+                func_args[name] = value
+        return func_args
 
     @staticmethod
     def _success(
