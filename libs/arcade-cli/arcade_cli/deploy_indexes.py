@@ -3,13 +3,15 @@
 ``AuthorIndexes`` holds the indexes uv and pip are set up with on the deployer's machine
 (environment, uv.toml, pyproject's ``[tool.uv]``, pip.conf), read where uv and pip look for
 them, so the wheel check resolves private packages as the author's own installs do. The
-config, and any credential in it, stays on this machine.
+config, and any credential in it, stays on this machine. Dependency bundling resolves and
+downloads private packages with the same config and credentials.
 """
 
 from __future__ import annotations
 
 import configparser
 import contextlib
+import netrc
 import os
 import re
 import sys
@@ -17,7 +19,7 @@ from collections.abc import Mapping
 from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any
-from urllib.parse import urlsplit, urlunsplit
+from urllib.parse import unquote, urlsplit, urlunsplit
 
 from arcade_cli.start_command import load_toml
 
@@ -42,6 +44,11 @@ class Index:
     explicit: bool = False
     default: bool = False
     source: str = ""
+
+    @property
+    def public_url(self) -> str:
+        """The URL without credentials."""
+        return strip_userinfo(self.url)
 
 
 @dataclass
@@ -72,6 +79,18 @@ class AuthorIndexes:
         for index in self.pip:
             args.extend(["--default-index" if index.default else "--index", index.url])
         return args
+
+    def index_for(self, url: str) -> Index | None:
+        """The configured index ``url`` belongs to: same origin, longest matching path."""
+        target = _origin(url)
+        candidates = [i for i in self.all if _origin(i.url) == target]
+        if not candidates:
+            return None
+        path = urlsplit(url).path
+        return max(
+            candidates,
+            key=lambda i: (path.startswith(urlsplit(i.url).path.rstrip("/")), len(i.url)),
+        )
 
     def name_for(self, url: str) -> str | None:
         """The configured name of the index at ``url``, for uv's ``--index name=url``."""
@@ -286,6 +305,13 @@ def strip_userinfo(url: str) -> str:
     return urlunsplit(parts._replace(netloc=parts.netloc.rsplit("@", 1)[1]))
 
 
+def userinfo(url: str) -> tuple[str, str] | None:
+    parts = urlsplit(url)
+    if parts.username is None and parts.password is None:
+        return None
+    return unquote(parts.username or ""), unquote(parts.password or "")
+
+
 def normalize_index_url(url: str) -> str:
     return strip_userinfo(url).rstrip("/").lower()
 
@@ -296,3 +322,35 @@ def is_pypi(url: str | None) -> bool:
         return False
     host = (urlsplit(url).hostname or "").lower()
     return host in PYPI_HOSTS
+
+
+def _origin(url: str) -> tuple[str, str, int | None]:
+    parts = urlsplit(url)
+    return (parts.scheme.lower(), (parts.hostname or "").lower(), parts.port)
+
+
+# Credentials on this machine
+
+
+def env_credentials(name: str, env: Mapping[str, str]) -> tuple[str, str] | None:
+    """``UV_INDEX_<NAME>_USERNAME`` and ``_PASSWORD``, as uv reads them for a named index."""
+    key = re.sub(r"[^A-Z0-9]", "_", name.upper())
+    username = env.get(f"UV_INDEX_{key}_USERNAME")
+    password = env.get(f"UV_INDEX_{key}_PASSWORD")
+    if username is None and password is None:
+        return None
+    return username or "", password or ""
+
+
+def netrc_credentials(url: str, env: Mapping[str, str], home: Path) -> tuple[str, str] | None:
+    path = Path(env["NETRC"]) if env.get("NETRC") else home / ".netrc"
+    if not path.is_file():
+        return None
+    try:
+        entry = netrc.netrc(str(path)).authenticators(urlsplit(url).hostname or "")
+    except (netrc.NetrcParseError, OSError):
+        return None
+    if entry is None:
+        return None
+    login, _, password = entry
+    return login or "", password or ""

@@ -8,6 +8,7 @@ from pathlib import Path
 
 import pytest
 from arcade_cli.context import DeploymentsRunner
+from arcade_cli.deploy_bundle import credentials_for
 from arcade_cli.deploy_indexes import (
     AuthorIndexes,
     Index,
@@ -18,6 +19,7 @@ from arcade_cli.deploy_wheels import check_wheels
 # Where pip reads the user's config file on this platform, with no APPDATA set.
 PIP_USER_FILE = "pip/pip.ini" if sys.platform == "win32" else ".config/pip/pip.conf"
 RUNNERS = [DeploymentsRunner(language="python", version="3.12", platform="manylinux_2_41")]
+SECRET = "s3cr3t-t0ken"
 
 
 def write(project: Path, files: dict[str, str]) -> Path:
@@ -350,3 +352,70 @@ class TestTheWheelCheckUsesTheAuthorsIndexes:
 
         args = uv.resolve_args()
         assert not {"--index", "--default-index", "--index-url", "--extra-index-url"} & set(args)
+
+
+class TestDownloadCredentials:
+    URL = "https://pypi.acme.test/simple/acme-billing/acme_billing-2.3.1-py3-none-any.whl"
+
+    def test_named_index_credentials_come_from_uv_index_env(self, tmp_path: Path) -> None:
+        indexes = AuthorIndexes(uv=[Index("https://pypi.acme.test/simple", name="acme-corp")])
+        env = {"UV_INDEX_ACME_CORP_USERNAME": "ci", "UV_INDEX_ACME_CORP_PASSWORD": SECRET}
+
+        assert credentials_for(self.URL, None, indexes, env, tmp_path, None) == ("ci", SECRET)
+
+    def test_userinfo_in_the_authors_own_config_is_used(self, tmp_path: Path) -> None:
+        indexes = AuthorIndexes(uv=[Index(f"https://ci:{SECRET}@pypi.acme.test/simple")])
+
+        assert credentials_for(self.URL, None, indexes, {}, tmp_path, None) == ("ci", SECRET)
+
+    def test_a_token_in_the_url_user_name_is_sent(self, tmp_path: Path) -> None:
+        indexes = AuthorIndexes(uv=[Index(f"https://{SECRET}@pypi.acme.test/simple")])
+
+        assert credentials_for(self.URL, None, indexes, {}, tmp_path, None) == (SECRET, "")
+
+    def test_a_url_user_name_takes_its_password_from_uv_index_env(self, tmp_path: Path) -> None:
+        indexes = AuthorIndexes(uv=[Index("https://ci@pypi.acme.test/simple", name="acme")])
+        env = {"UV_INDEX_ACME_PASSWORD": SECRET}
+
+        assert credentials_for(self.URL, None, indexes, env, tmp_path, None) == ("ci", SECRET)
+
+    def test_netrc_is_used(self, tmp_path: Path) -> None:
+        write(tmp_path, {"netrc": f"machine pypi.acme.test login ci password {SECRET}\n"})
+        (tmp_path / "netrc").chmod(0o600)
+
+        found = credentials_for(
+            self.URL, None, AuthorIndexes(), {"NETRC": str(tmp_path / "netrc")}, tmp_path, None
+        )
+
+        assert found == ("ci", SECRET)
+
+    def test_uv_auth_is_asked_for_the_configured_user_name(self, tmp_path: Path) -> None:
+        indexes = AuthorIndexes(uv=[Index("https://pypi.acme.test/simple", name="acme")])
+        calls: list[list[str]] = []
+
+        def uv(args: list[str], stdin: str, timeout: int) -> subprocess.CompletedProcess[str]:
+            calls.append(args)
+            return subprocess.CompletedProcess(args, 0, f"{SECRET}\n", "")
+
+        found = credentials_for(
+            self.URL, None, indexes, {"UV_INDEX_ACME_USERNAME": "ci"}, tmp_path, uv
+        )
+
+        assert found == ("ci", SECRET)
+        assert calls == [["auth", "token", "https://pypi.acme.test/simple", "--username", "ci"]]
+
+    def test_uv_auth_without_a_user_name_uses_its_token_user(self, tmp_path: Path) -> None:
+        indexes = AuthorIndexes(uv=[Index("https://pypi.acme.test/simple", name="acme")])
+
+        def uv(args: list[str], stdin: str, timeout: int) -> subprocess.CompletedProcess[str]:
+            return subprocess.CompletedProcess(args, 0, SECRET, "")
+
+        assert credentials_for(self.URL, None, indexes, {}, tmp_path, uv) == ("__token__", SECRET)
+
+    def test_credentials_never_go_to_another_host(self, tmp_path: Path) -> None:
+        indexes = AuthorIndexes(uv=[Index(f"https://ci:{SECRET}@pypi.acme.test/simple")])
+        url = "https://files.cdn.test/acme_billing-2.3.1-py3-none-any.whl"
+
+        found = credentials_for(url, "https://pypi.acme.test/simple", indexes, {}, tmp_path, None)
+
+        assert found is None
