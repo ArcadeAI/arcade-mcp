@@ -244,16 +244,18 @@ _HOMEBREW_PREFIXES = ("/opt/homebrew", "/usr/local")
 
 
 def _homebrew_prefixes(env: Mapping[str, str]) -> list[str]:
-    """Homebrew prefixes whose Python the author's pip may run on, without duplicates.
+    """Homebrew prefixes whose Python the author's pip may run on, the likeliest last: it wins.
 
-    The author's pip need not run on this CLI's interpreter, so the standard prefixes and
-    HOMEBREW_PREFIX are read too: a pip.conf there exists only for Homebrew's pip.
+    The author's pip need not run on this CLI's interpreter, so HOMEBREW_PREFIX, which the
+    shell's brew sets, wins over the interpreter's prefix. The standard prefixes are read
+    only when neither is known, so a stray file there can't replace the author's index.
     """
-    prefixes = [env.get("HOMEBREW_PREFIX", "")]
+    prefixes: list[str] = []
     if match := _HOMEBREW_PYTHON.fullmatch(sys.base_prefix):
         prefixes.append(match["prefix"])
-    prefixes += _HOMEBREW_PREFIXES
-    return list(dict.fromkeys(p.rstrip("/") for p in prefixes if p.strip("/")))
+    prefixes.append(env.get("HOMEBREW_PREFIX", ""))
+    known = [p.rstrip("/") for p in prefixes if p.strip("/")]
+    return list(dict.fromkeys(known or _HOMEBREW_PREFIXES))
 
 
 def _pip_user_files(env: Mapping[str, str], home: Path) -> list[Path]:

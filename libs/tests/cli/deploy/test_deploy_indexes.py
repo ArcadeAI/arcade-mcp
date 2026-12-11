@@ -153,8 +153,8 @@ class TestAuthorIndexConfig:
         brew = write(
             tmp_path / "brew", {"share/pip/pip.conf": "[global]\nindex-url = https://brew.test\n"}
         )
-        framework = brew / "opt/python@3.13/Frameworks/Python.framework/Versions/3.13"
-        monkeypatch.setattr(sys, "base_prefix", str(framework))
+        framework = f"{brew.as_posix()}/opt/python@3.13/Frameworks/Python.framework/Versions/3.13"
+        monkeypatch.setattr(sys, "base_prefix", framework)
 
         indexes = load_author_indexes(tmp_path, env={}, home=tmp_path / "home")
 
@@ -177,6 +177,40 @@ class TestAuthorIndexConfig:
 
         assert [i.url for i in brewed.pip if i.url.endswith(".test")] == ["https://brew.test"]
         assert [i.url for i in xdg.pip if i.url.endswith(".test")] == ["https://s.test"]
+
+    def test_homebrew_prefix_wins_over_the_interpreters_and_skips_the_standard_ones(
+        self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        monkeypatch.setattr(sys, "platform", "darwin")
+        cli = write(
+            tmp_path / "cli", {"share/pip/pip.conf": "[global]\nindex-url = https://cli.test\n"}
+        )
+        shell = write(
+            tmp_path / "sh", {"share/pip/pip.conf": "[global]\nindex-url = https://sh.test\n"}
+        )
+        framework = f"{cli.as_posix()}/opt/python@3.12/Frameworks/Python.framework/Versions/3.12"
+        monkeypatch.setattr(sys, "base_prefix", framework)
+        monkeypatch.setattr("arcade_cli.deploy_indexes._HOMEBREW_PREFIXES", (str(tmp_path / "x"),))
+
+        indexes = load_author_indexes(
+            tmp_path, env={"HOMEBREW_PREFIX": str(shell)}, home=tmp_path / "home"
+        )
+
+        assert [i.url for i in indexes.pip if i.url.endswith(".test")] == ["https://sh.test"]
+
+    def test_standard_homebrew_prefixes_are_read_when_none_is_known(
+        self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        monkeypatch.setattr(sys, "platform", "darwin")
+        monkeypatch.setattr(sys, "base_prefix", "/usr")
+        brew = write(
+            tmp_path / "brew", {"share/pip/pip.conf": "[global]\nindex-url = https://brew.test\n"}
+        )
+        monkeypatch.setattr("arcade_cli.deploy_indexes._HOMEBREW_PREFIXES", (str(brew),))
+
+        indexes = load_author_indexes(tmp_path, env={}, home=tmp_path / "home")
+
+        assert [i.url for i in indexes.pip if i.url.endswith(".test")] == ["https://brew.test"]
 
     def test_pip_config_files_are_read(self, tmp_path: Path) -> None:
         home = tmp_path / "home"
