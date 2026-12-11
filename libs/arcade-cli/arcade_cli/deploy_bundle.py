@@ -58,6 +58,7 @@ from arcade_cli.deploy_indexes import (
     is_pypi,
     load_author_indexes,
     netrc_credentials,
+    refuse_index_credentials,
     requirements_files,
     strip_userinfo,
     userinfo,
@@ -1093,14 +1094,16 @@ def prepare_bundling(
     engine_url: str,
     keep_index_config: bool = False,
 ) -> Bundling:
-    """Settle the mode, the target and the packed copies of the files bundling rewrites.
+    """Settle the mode and target, and refuse index credentials in the bundle.
 
-    ``keep_index_config`` packs the index settings as written: the runner then uses them,
-    so it must be able to reach every index they name.
+    The credential refusal runs whether or not bundling is on, against the packed copy of
+    each file. ``keep_index_config`` packs the index settings as written: the runner then
+    uses them, so it must be able to reach every index they name.
     """
     mode = bundle_mode(flag, configured)
     target = runner_target(runners, engine_url) if mode != "off" else None
     overrides = {} if keep_index_config else packed_overrides(project_dir, mode)
+    refuse_index_credentials(project_dir, protocol, overrides)
     return Bundling(mode=mode, target=target, overrides=overrides)
 
 

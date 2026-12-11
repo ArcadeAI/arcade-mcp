@@ -704,6 +704,14 @@ class TestRefusedBeforeUpload:
 
         self.refused(project, engine, r"/worker/health.*arcade-mcp")
 
+    def test_a_credential_in_an_index_url(self, tmp_path: Path, engine: FakeEngine) -> None:
+        project = stand_in(tmp_path)
+        (project / "requirements.txt").write_text(
+            "--index-url https://ci:t0ken@pypi.acme.test/simple\nfastmcp==4.1.3\n"
+        )
+
+        self.refused(project, engine, r"requirements.txt line 1: https://ci:\*\*\*@")
+
     def test_no_supported_framework(self, tmp_path: Path, engine: FakeEngine) -> None:
         project = tmp_path / "plain"
         project.mkdir()

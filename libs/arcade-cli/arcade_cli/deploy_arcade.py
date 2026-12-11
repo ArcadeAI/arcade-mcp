@@ -29,6 +29,7 @@ from arcade_cli.deploy_config import (
     resolve_declared_values,
     runner_settings_json,
 )
+from arcade_cli.deploy_indexes import index_warnings
 from arcade_cli.deploy_mcp import (
     project_python,
     refuse_skipping_declared_secrets,
@@ -102,6 +103,8 @@ def prepare_arcade_deploy(
         engine_url=engine_url,
         keep_index_config=config.keep_index_config,
     )
+    for warning in index_warnings(project_dir):
+        console.print(f"[!] {warning}", style="yellow", markup=False)
     if bundling.mode != "all":
         warn_about_missing_wheels(project_dir, "arcade", runners)
 

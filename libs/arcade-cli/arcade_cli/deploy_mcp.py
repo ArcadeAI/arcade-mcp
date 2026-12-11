@@ -60,6 +60,7 @@ from arcade_cli.deploy_config import (
     resolve_declared_values,
     runner_settings_json,
 )
+from arcade_cli.deploy_indexes import index_warnings
 from arcade_cli.deploy_wheels import check_wheels
 from arcade_cli.secret import load_env_file
 from arcade_cli.start_command import (
@@ -138,6 +139,8 @@ def deploy_mcp_server(
         engine_url=engine_url,
         keep_index_config=config.keep_index_config,
     )
+    for warning in index_warnings(project_dir):
+        console.print(f"[!] {warning}", style="yellow", markup=False)
     if bundling.mode != "all":
         # In "all" mode bundling itself refuses a dependency without a wheel.
         warn_about_missing_wheels(project_dir, "mcp", runners)

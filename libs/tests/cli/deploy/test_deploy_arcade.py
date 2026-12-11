@@ -522,6 +522,20 @@ class TestDeploymentRunners:
         assert deploy.deployment_runners("http://engine.test") == PY312
 
 
+class TestIndexCredentials:
+    def test_an_index_credential_in_the_bundle_is_refused_before_upload(
+        self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch, engine: FakeEngine
+    ) -> None:
+        project = arcade_project(tmp_path, monkeypatch)
+        (project / "requirements.txt").write_text(
+            "--index-url https://ci:t0ken@pypi.acme.test/simple\narcade-mcp-server==1.23.0\n"
+        )
+
+        with pytest.raises(ProjectCheckError, match=r"requirements.txt line 1: https://ci:\*\*\*@"):
+            run_deploy(skip_validate=True)
+        assert not engine.uploaded
+
+
 class TestDependencyBundling:
     BUNDLING_RUNNER = [
         DeploymentsRunner(

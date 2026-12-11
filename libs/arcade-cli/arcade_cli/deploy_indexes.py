@@ -1,10 +1,14 @@
-"""The deployer's own package index config.
+"""Package indexes: keeping their credentials out of bundles, and using the author's own.
 
-``AuthorIndexes`` holds the indexes uv and pip are set up with on the deployer's machine
-(environment, uv.toml, pyproject's ``[tool.uv]``, pip.conf), read where uv and pip look for
-them, so the wheel check resolves private packages as the author's own installs do. The
-config, and any credential in it, stays on this machine. Dependency bundling resolves and
-downloads private packages with the same config and credentials.
+The runner installs from the files in the bundle, so a password or token in an index URL
+there is uploaded with it. ``refuse_index_credentials`` refuses that before anything is
+uploaded, whether or not dependencies are bundled. The credential belongs in the author's or
+CI's own uv or pip config, which the CLI reads on their machine and never uploads.
+
+``AuthorIndexes`` is that config: the indexes uv and pip are set up with on the deployer's
+machine (environment, uv.toml, pyproject's ``[tool.uv]``, pip.conf), so the wheel check and
+dependency bundling resolve private packages as the author's own installs do, and bundling
+can download them with the same credentials.
 """
 
 from __future__ import annotations
@@ -16,25 +20,101 @@ import netrc
 import os
 import re
 import sys
-from collections.abc import Mapping
+from collections.abc import Iterable, Mapping
 from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any
 from urllib.parse import unquote, urlsplit, urlunsplit
 
+from arcade_cli.deploy_checks import ProjectCheckError, Protocol
 from arcade_cli.start_command import load_toml
 
 PYPI_INDEX = "https://pypi.org/simple"
 # Hosts that serve public PyPI's files and pages.
 PYPI_HOSTS = frozenset({"pypi.org", "files.pythonhosted.org", "pypi.python.org"})
 
+# A URL with userinfo: ``scheme://userinfo@``. The userinfo can't hold a slash, and runs to
+# the last ``@`` before the host, as URL parsers read it, so a password holding ``@`` is
+# redacted whole.
+_USERINFO = re.compile(r"(?P<scheme>[A-Za-z][A-Za-z0-9+.-]*)://(?P<userinfo>[^/\s\"'<>]+)@")
 _INCLUDE = re.compile(r"^(?:-r|--requirement|-c|--constraint)(?:\s*=\s*|\s+)(\S+)$")
 INDEX_OPTION = re.compile(
     r"^(--index-url|-i|--extra-index-url|--find-links|-f|--no-index)(?:\s*=\s*|\s+|$)(\S*)$"
 )
 
 
-# Install files in the bundle
+# Credentials in the bundle
+
+
+@dataclass(frozen=True)
+class CredentialFinding:
+    """A URL with credentials in a file the bundle carries."""
+
+    file: str
+    line: int
+    url: str  # redacted
+
+
+def find_credentials(files: Iterable[tuple[str, str]]) -> list[CredentialFinding]:
+    """The URLs with a password or token among ``(file name, text)`` pairs.
+
+    Any userinfo counts, except a bare user name in an SSH URL (``git+ssh://git@host``),
+    which names an account rather than holding a secret. Lines ending in a backslash are
+    joined to the next, as pip and uv read them, so a URL split across them is still found.
+    """
+    findings = []
+    for name, text in files:
+        for number, line in _logical_lines(text):
+            for match in _USERINFO.finditer(line):
+                scheme, userinfo = match.group("scheme").lower(), match.group("userinfo")
+                if "ssh" in scheme and ":" not in userinfo:
+                    continue
+                findings.append(CredentialFinding(name, number, _redacted_url(line, match)))
+    return findings
+
+
+def _logical_lines(text: str) -> list[tuple[int, str]]:
+    """The lines with backslash continuations joined, each with its first line's number."""
+    lines: list[tuple[int, str]] = []
+    pending: list[str] = []
+    start = 1
+    for number, line in enumerate(text.splitlines(), start=1):
+        if not pending:
+            start = number
+        if line.endswith("\\"):
+            pending.append(line[:-1])
+            continue
+        lines.append((start, "".join([*pending, line])))
+        pending = []
+    if pending:
+        lines.append((start, "".join(pending)))
+    return lines
+
+
+def _redacted_url(line: str, match: re.Match[str]) -> str:
+    userinfo = match.group("userinfo")
+    user, has_password, _ = userinfo.partition(":")
+    shown = f"{user}:***" if has_password else "***"
+    rest = re.match(r"[^\s\"'<>,\]]*", line[match.end() :])
+    return f"{match.group('scheme')}://{shown}@{rest.group(0) if rest else ''}"
+
+
+def bundle_install_files(project_dir: Path, protocol: Protocol) -> list[Path]:
+    """The files in the bundle that the runner's installers read, and that name indexes.
+
+    requirements.txt and its includes, fastmcp.json and its requirements file,
+    pyproject.toml, uv.toml, and for an MCP server uv.lock (an Arcade server's bundle
+    leaves ``*.lock`` behind). Includes outside the project aren't in the bundle.
+    """
+    root = project_dir.resolve()
+    names = ["requirements.txt", "pyproject.toml", "uv.toml", "fastmcp.json"]
+    if protocol == "mcp":
+        names.append("uv.lock")
+    files = [root / name for name in names if (root / name).is_file()]
+    for requirements in requirements_files(project_dir):
+        if requirements not in files:
+            files.append(requirements)
+    return files
 
 
 def requirements_files(project_dir: Path) -> list[Path]:
@@ -74,6 +154,36 @@ def _fastmcp_requirements(root: Path) -> Path | None:
         if isinstance(requirements, str):
             return root / requirements
     return None
+
+
+def refuse_index_credentials(
+    project_dir: Path, protocol: Protocol, packed: Mapping[Path, str] | None = None
+) -> None:
+    """Refuse a bundle whose install files carry an index credential.
+
+    ``packed`` holds the files whose packed copy differs from the project's (bundling strips
+    index config from them), keyed by their resolved path. There's no off switch: a
+    credential in a bundle is always wrong.
+    """
+    packed = packed or {}
+    root = project_dir.resolve()
+    files = []
+    for path in bundle_install_files(project_dir, protocol):
+        text = packed[path] if path in packed else path.read_text(encoding="utf-8-sig")
+        files.append((path.relative_to(root).as_posix(), text))
+    findings = find_credentials(files)
+    if not findings:
+        return
+    where = "\n".join(f"  {f.file} line {f.line}: {f.url}" for f in findings)
+    raise ProjectCheckError(
+        "These URLs carry a password or token, which would be uploaded inside the bundle:\n"
+        f"{where}\n"
+        "Remove the credential from the URL and keep it in your own uv or pip config instead, "
+        "for example UV_INDEX_<NAME>_USERNAME and UV_INDEX_<NAME>_PASSWORD for a named uv index, "
+        "or a .netrc entry. For packages that only that index serves, set "
+        'bundle_dependencies = "private" in [tool.arcade.deploy] so the CLI downloads them on '
+        "this machine and the runner never contacts the index."
+    )
 
 
 # The author's own index config
@@ -143,6 +253,47 @@ class AuthorIndexes:
             if index.name and normalize_index_url(index.url) == wanted:
                 return index.name
         return None
+
+
+def pip_extra_index_warning(indexes: AuthorIndexes) -> str | None:
+    """A warning about pip extra indexes, which invite dependency confusion."""
+    extras = [index for index in indexes.pip if not index.default]
+    if not extras:
+        return None
+    where = ", ".join(sorted({index.source for index in extras}))
+    return (
+        f"Your pip config sets extra-index-url ({where}). pip installs the highest version "
+        "it finds on any index, so a public package with the same name as one of your "
+        "private ones can win (dependency confusion). Use uv explicit indexes with "
+        "[tool.uv.sources] for private packages instead."
+    )
+
+
+def bundle_extra_index_warning(project_dir: Path) -> str | None:
+    """The same warning for ``--extra-index-url`` lines in the bundle's requirements files."""
+    root = project_dir.resolve()
+    found = []
+    for path in requirements_files(project_dir):
+        for line in path.read_text(encoding="utf-8-sig").splitlines():
+            option = INDEX_OPTION.match(re.sub(r"(^|\s)#.*", "", line).strip())
+            if option and option.group(1) == "--extra-index-url":
+                found.append(path.relative_to(root).as_posix())
+                break
+    if not found:
+        return None
+    return (
+        f"{', '.join(found)} uses --extra-index-url. pip on the runner installs the highest "
+        "version it finds on any index, so a public package with the same name as one of "
+        "your private ones can win (dependency confusion). Use a single --index-url, or "
+        'bundle the private packages with bundle_dependencies = "private".'
+    )
+
+
+def index_warnings(project_dir: Path) -> list[str]:
+    """Warnings about extra indexes in the deployer's pip config and in the bundle."""
+    warnings = [pip_extra_index_warning(load_author_indexes(project_dir))]
+    warnings.append(bundle_extra_index_warning(project_dir))
+    return [w for w in warnings if w]
 
 
 def load_author_indexes(

@@ -1,4 +1,4 @@
-"""The author's own index config is read as uv and pip read it, and the wheel check uses it."""
+"""Index credentials stay out of bundles; the author's own index config is used."""
 
 from __future__ import annotations
 
@@ -9,10 +9,15 @@ from pathlib import Path
 import pytest
 from arcade_cli.context import DeploymentsRunner
 from arcade_cli.deploy_bundle import credentials_for
+from arcade_cli.deploy_checks import ProjectCheckError
 from arcade_cli.deploy_indexes import (
     AuthorIndexes,
     Index,
+    bundle_extra_index_warning,
+    find_credentials,
     load_author_indexes,
+    pip_extra_index_warning,
+    refuse_index_credentials,
 )
 from arcade_cli.deploy_wheels import check_wheels
 
@@ -28,6 +33,159 @@ def write(project: Path, files: dict[str, str]) -> Path:
         path.parent.mkdir(parents=True, exist_ok=True)
         path.write_text(content, encoding="utf-8")
     return project
+
+
+def refusal(project: Path, protocol: str = "mcp") -> str:
+    with pytest.raises(ProjectCheckError) as e:
+        refuse_index_credentials(project, protocol)  # type: ignore[arg-type]
+    return str(e.value)
+
+
+class TestCredentialsAreRefused:
+    def test_requirements_txt_names_file_and_line_and_redacts_the_password(
+        self, tmp_path: Path
+    ) -> None:
+        write(
+            tmp_path,
+            {
+                "requirements.txt": (
+                    f"httpx==0.28.1\n--extra-index-url https://ci:{SECRET}@pypi.acme.test/simple\n"
+                )
+            },
+        )
+
+        message = refusal(tmp_path)
+
+        assert "requirements.txt line 2" in message
+        assert "https://ci:***@pypi.acme.test/simple" in message
+        assert SECRET not in message
+        assert 'bundle_dependencies = "private"' in message
+
+    @pytest.mark.parametrize(
+        ("files", "where"),
+        [
+            pytest.param(
+                {
+                    "requirements.txt": "-r requirements/base.txt\n",
+                    "requirements/base.txt": f"-i https://{SECRET}@pypi.acme.test/simple\nhttpx\n",
+                },
+                "requirements/base.txt line 1",
+                id="r-include",
+            ),
+            pytest.param(
+                {
+                    "fastmcp.json": '{"environment": {"requirements": "deps.txt"}}',
+                    "deps.txt": f"--index-url https://u:{SECRET}@pypi.acme.test/simple\n",
+                },
+                "deps.txt line 1",
+                id="fastmcp-json-requirements",
+            ),
+            pytest.param(
+                {
+                    "pyproject.toml": (
+                        '[project]\nname = "srv"\nversion = "0.1.0"\n\n'
+                        '[[tool.uv.index]]\nname = "acme"\n'
+                        f'url = "https://ci:{SECRET}@pypi.acme.test/simple"\n'
+                    )
+                },
+                "pyproject.toml line 7",
+                id="pyproject-uv-index",
+            ),
+            pytest.param(
+                {
+                    "uv.lock": (
+                        'version = 1\n\n[[package]]\nname = "acme-billing"\nversion = "2.3.1"\n'
+                        f'source = {{ registry = "https://ci:{SECRET}@pypi.acme.test/simple" }}\n'
+                    )
+                },
+                "uv.lock line 6",
+                id="uv-lock-source",
+            ),
+            pytest.param(
+                {"requirements.txt": f"acme @ git+https://{SECRET}@github.com/acme/acme.git\n"},
+                "requirements.txt line 1",
+                id="git-https-token",
+            ),
+            pytest.param(
+                {"uv.toml": f'[[index]]\nurl = "https://u:{SECRET}@pypi.acme.test/simple"\n'},
+                "uv.toml line 2",
+                id="uv-toml",
+            ),
+        ],
+    )
+    def test_every_install_source_is_scanned(
+        self, tmp_path: Path, files: dict[str, str], where: str
+    ) -> None:
+        write(tmp_path, files)
+
+        message = refusal(tmp_path)
+
+        assert where in message
+        assert SECRET not in message
+
+    def test_a_password_holding_an_at_sign_is_redacted_whole(self, tmp_path: Path) -> None:
+        write(tmp_path, {"requirements.txt": "-i https://ci:p@ss@pypi.acme.test/simple\n"})
+
+        message = refusal(tmp_path)
+
+        assert "https://ci:***@pypi.acme.test/simple" in message
+        assert "ss@" not in message
+
+    def test_a_url_split_by_a_backslash_continuation_is_found(self, tmp_path: Path) -> None:
+        write(
+            tmp_path,
+            {"requirements.txt": f"httpx\n--extra-index-url https://ci:{SECRET[:4]}\\\n"
+             f"{SECRET[4:]}@pypi.acme.test/simple\n"},
+        )  # fmt: skip
+
+        message = refusal(tmp_path)
+
+        assert "requirements.txt line 2: https://ci:***@pypi.acme.test/simple" in message
+        assert SECRET[4:] not in message
+
+    def test_an_arcade_bundle_leaves_uv_lock_behind_so_it_isnt_scanned(
+        self, tmp_path: Path
+    ) -> None:
+        write(
+            tmp_path,
+            {"uv.lock": f'source = {{ registry = "https://u:{SECRET}@pypi.acme.test/simple" }}\n'},
+        )
+
+        refuse_index_credentials(tmp_path, "arcade")
+
+    def test_index_lines_without_credentials_are_allowed(self, tmp_path: Path) -> None:
+        write(
+            tmp_path,
+            {"requirements.txt": "--index-url https://pypi.acme.test/simple\nhttpx\n"},
+        )
+
+        refuse_index_credentials(tmp_path, "mcp")
+
+    def test_an_ssh_user_name_is_not_a_credential(self, tmp_path: Path) -> None:
+        write(tmp_path, {"requirements.txt": "acme @ git+ssh://git@github.com/acme/acme.git\n"})
+
+        refuse_index_credentials(tmp_path, "mcp")
+
+    def test_the_packed_copy_is_what_counts(self, tmp_path: Path) -> None:
+        write(tmp_path, {"requirements.txt": f"-i https://u:{SECRET}@pypi.acme.test/simple\n"})
+        packed = {(tmp_path / "requirements.txt").resolve(): "\n"}
+
+        refuse_index_credentials(tmp_path, "mcp", packed)
+
+    def test_includes_outside_the_project_arent_in_the_bundle(self, tmp_path: Path) -> None:
+        project = tmp_path / "srv"
+        write(tmp_path, {"shared.txt": f"-i https://u:{SECRET}@pypi.acme.test/simple\n"})
+        write(project, {"requirements.txt": "-r ../shared.txt\n"})
+
+        refuse_index_credentials(project, "mcp")
+
+    def test_email_addresses_and_versions_are_not_urls(self) -> None:
+        files = [
+            ("pyproject.toml", 'authors = [{ email = "dev@example.com" }]\n'),
+            ("requirements.txt", "acme @ https://github.com/acme/acme/archive/v1@main.zip\n"),
+        ]
+
+        assert find_credentials(files) == []
 
 
 class TestAuthorIndexConfig:
@@ -255,6 +413,28 @@ class TestAuthorIndexConfig:
             "https://env.test/simple",
             "https://more.acme.test/simple",
         ]
+
+    def test_pip_extra_index_url_warns_about_dependency_confusion(self, tmp_path: Path) -> None:
+        indexes = load_author_indexes(
+            tmp_path, env={"PIP_EXTRA_INDEX_URL": "https://more.acme.test/simple"}, home=tmp_path
+        )
+
+        warning = pip_extra_index_warning(indexes)
+
+        assert warning is not None
+        assert "PIP_EXTRA_INDEX_URL" in warning
+        assert "dependency confusion" in warning
+        assert "[tool.uv.sources]" in warning
+
+    def test_no_pip_config_means_no_warning(self, tmp_path: Path) -> None:
+        assert pip_extra_index_warning(load_author_indexes(tmp_path, env={}, home=tmp_path)) is None
+
+    def test_extra_index_url_in_the_bundle_warns_too(self, tmp_path: Path) -> None:
+        write(tmp_path, {"requirements.txt": "--extra-index-url https://more.test/simple\nhttpx\n"})
+
+        warning = bundle_extra_index_warning(tmp_path)
+
+        assert warning is not None and "requirements.txt" in warning
 
 
 class FakeUv:
