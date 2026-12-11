@@ -226,10 +226,34 @@ def _pip_global_files(env: Mapping[str, str]) -> list[Path]:
         return [Path(program_data) / "pip" / "pip.ini"] if program_data else []
     if sys.platform == "darwin":
         # pip's site config on macOS is its site data directory, and /etc isn't read.
-        dirs = (env.get("XDG_DATA_DIRS") or "/Library/Application Support").split(os.pathsep)
+        if env.get("XDG_DATA_DIRS"):
+            dirs = env["XDG_DATA_DIRS"].split(os.pathsep)
+        else:
+            # A Homebrew Python's pip reads {prefix}/share/pip first, then /Library.
+            shares = [f"{prefix}/share" for prefix in _homebrew_prefixes(env)]
+            dirs = [*shares, "/Library/Application Support"]
         return [Path(d) / "pip" / "pip.conf" for d in dirs if d]
     dirs = (env.get("XDG_CONFIG_DIRS") or "/etc/xdg").split(os.pathsep)
     return [*(Path(d) / "pip" / "pip.conf" for d in dirs if d), Path("/etc/pip.conf")]
+
+
+# A Homebrew Python is a framework build linked from {prefix}/opt/python@X.Y, and a venv
+# made from it keeps that as sys.base_prefix.
+_HOMEBREW_PYTHON = re.compile(r"(?P<prefix>.+)/opt/python[^/]*/Frameworks/Python\.framework/.*")
+_HOMEBREW_PREFIXES = ("/opt/homebrew", "/usr/local")
+
+
+def _homebrew_prefixes(env: Mapping[str, str]) -> list[str]:
+    """Homebrew prefixes whose Python the author's pip may run on, without duplicates.
+
+    The author's pip need not run on this CLI's interpreter, so the standard prefixes and
+    HOMEBREW_PREFIX are read too: a pip.conf there exists only for Homebrew's pip.
+    """
+    prefixes = [env.get("HOMEBREW_PREFIX", "")]
+    if match := _HOMEBREW_PYTHON.fullmatch(sys.base_prefix):
+        prefixes.append(match["prefix"])
+    prefixes += _HOMEBREW_PREFIXES
+    return list(dict.fromkeys(p.rstrip("/") for p in prefixes if p.strip("/")))
 
 
 def _pip_user_files(env: Mapping[str, str], home: Path) -> list[Path]:

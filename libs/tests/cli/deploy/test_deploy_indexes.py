@@ -146,6 +146,38 @@ class TestAuthorIndexConfig:
             "https://s.test",
         ]
 
+    def test_macos_reads_a_homebrew_pythons_pip_config(
+        self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        monkeypatch.setattr(sys, "platform", "darwin")
+        brew = write(
+            tmp_path / "brew", {"share/pip/pip.conf": "[global]\nindex-url = https://brew.test\n"}
+        )
+        framework = brew / "opt/python@3.13/Frameworks/Python.framework/Versions/3.13"
+        monkeypatch.setattr(sys, "base_prefix", str(framework))
+
+        indexes = load_author_indexes(tmp_path, env={}, home=tmp_path / "home")
+
+        assert [i.url for i in indexes.pip if i.url.endswith(".test")] == ["https://brew.test"]
+
+    def test_macos_reads_homebrew_prefix_and_xdg_data_dirs_replaces_it(
+        self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        monkeypatch.setattr(sys, "platform", "darwin")
+        brew = write(
+            tmp_path / "brew", {"share/pip/pip.conf": "[global]\nindex-url = https://brew.test\n"}
+        )
+        site = write(tmp_path / "site", {"pip/pip.conf": "[global]\nindex-url = https://s.test\n"})
+        home = tmp_path / "home"
+
+        brewed = load_author_indexes(tmp_path, env={"HOMEBREW_PREFIX": str(brew)}, home=home)
+        xdg = load_author_indexes(
+            tmp_path, env={"HOMEBREW_PREFIX": str(brew), "XDG_DATA_DIRS": str(site)}, home=home
+        )
+
+        assert [i.url for i in brewed.pip if i.url.endswith(".test")] == ["https://brew.test"]
+        assert [i.url for i in xdg.pip if i.url.endswith(".test")] == ["https://s.test"]
+
     def test_pip_config_files_are_read(self, tmp_path: Path) -> None:
         home = tmp_path / "home"
         write(
