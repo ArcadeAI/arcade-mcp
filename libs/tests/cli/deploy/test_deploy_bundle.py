@@ -296,6 +296,64 @@ class TestPrivate:
         assert plan.left_for_runner == 2  # httpx and fastmcp; pywin32 isn't for Linux.
         assert len(downloads.calls) == 2
 
+    def test_a_pypi_package_that_ships_only_an_sdist_is_left_for_the_runner(
+        self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        project = write(tmp_path / "srv", {"requirements.txt": "docopt==0.6.2\n", "server.py": ""})
+        uv = FakeUv(
+            compile=(
+                'lock-version = "1.0"\n[[packages]]\nname = "docopt"\nversion = "0.6.2"\n'
+                'sdist = { url = "https://files.pythonhosted.org/packages/a2/docopt-0.6.2.tar.gz" }\n'
+            )
+        )
+
+        plan = bundle(project, "private", uv, monkeypatch=monkeypatch)
+
+        assert plan.wheels == []
+        assert plan.left_for_runner == 1
+
+    def test_a_local_version_wheel_is_bundled_under_its_decoded_name(
+        self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        project = write(tmp_path / "srv", {"requirements.txt": "torch==2.7.0+cpu\n", "server.py": ""})
+        url = (
+            "https://download.pytorch.org/whl/cpu/"
+            "torch-2.7.0%2Bcpu-cp312-cp312-manylinux_2_28_x86_64.whl"
+        )
+        uv = FakeUv(
+            compile=(
+                'lock-version = "1.0"\n[[packages]]\nname = "torch"\nversion = "2.7.0+cpu"\n'
+                f'index = "https://download.pytorch.org/whl/cpu"\nwheels = [{{ url = "{url}" }}]\n'
+            )
+        )
+        downloads = FakeDownloads()
+
+        plan = bundle(project, "private", uv, downloads=downloads, monkeypatch=monkeypatch)
+
+        assert [w.file for w in plan.wheels] == [
+            "torch-2.7.0+cpu-cp312-cp312-manylinux_2_28_x86_64.whl"
+        ]
+        assert [u for u, _ in downloads.calls] == [url]
+
+    def test_a_wheel_from_a_local_find_links_directory_is_copied_from_disk(
+        self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        project = write(tmp_path / "srv", {"requirements.txt": "acme-local==1.0\n", "server.py": ""})
+        local = write(tmp_path / "links", {"acme_local-1.0-py3-none-any.whl": "local wheel"})
+        wheel = local / "acme_local-1.0-py3-none-any.whl"
+        uv = FakeUv(
+            compile=(
+                'lock-version = "1.0"\n[[packages]]\nname = "acme-local"\nversion = "1.0"\n'
+                f'wheels = [{{ url = "{wheel.as_uri()}" }}]\n'
+            )
+        )
+        downloads = FakeDownloads()
+
+        plan = bundle(project, "private", uv, downloads=downloads, monkeypatch=monkeypatch)
+
+        assert downloads.calls == []
+        assert [w.path.read_text() for w in plan.wheels] == ["local wheel"]
+
     def test_git_dependencies_are_left_for_the_runner(
         self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
     ) -> None:
@@ -565,9 +623,14 @@ class TestLocalRun:
         assert versions is not None
         assert versions["pytest"] == pytest.__version__
 
-    def test_no_interpreter_or_one_that_wont_run_gives_no_versions(self, tmp_path: Path) -> None:
+    def test_no_interpreter_means_no_local_run_to_compare(self) -> None:
         assert local_versions(None) is None
-        assert local_versions(tmp_path / "missing-python") is None
+
+    def test_an_interpreter_that_wont_run_refuses_rather_than_skip_the_comparison(
+        self, tmp_path: Path
+    ) -> None:
+        with pytest.raises(BundleRefusedError, match="missing-python"):
+            local_versions(tmp_path / "missing-python")
 
 
 class TestPacking:
@@ -780,3 +843,8 @@ class TestStripping:
         text = "-i https://a.test/simple\n--extra-index-url=https://b.test\n-f ./wheels\nhttpx\n"
 
         assert strip_index_options(text) == "\n\n\nhttpx\n"
+
+    def test_a_continued_index_option_goes_with_its_url(self) -> None:
+        text = "--extra-index-url \\\n  https://u:p@private.example/simple\nhttpx\n"
+
+        assert strip_index_options(text) == "\n\nhttpx\n"

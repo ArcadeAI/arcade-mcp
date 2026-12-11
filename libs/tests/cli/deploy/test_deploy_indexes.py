@@ -412,6 +412,47 @@ class TestDownloadCredentials:
 
         assert credentials_for(self.URL, None, indexes, {}, tmp_path, uv) == ("__token__", SECRET)
 
+    def test_the_index_uv_reported_wins_over_another_on_the_same_host(
+        self, tmp_path: Path
+    ) -> None:
+        one = "https://gitlab.test/api/v4/projects/1/packages/pypi/simple"
+        indexes = AuthorIndexes(
+            uv=[
+                Index(one, name="one"),
+                Index(
+                    "https://ci:a-much-longer-secret@gitlab.test/api/v4/projects/22/packages/pypi/simple",
+                    name="two",
+                ),
+            ]
+        )
+        url = "https://gitlab.test/api/v4/projects/1/packages/pypi/files/ab/x-1.0-py3-none-any.whl"
+        env = {"UV_INDEX_ONE_USERNAME": "ci", "UV_INDEX_ONE_PASSWORD": SECRET}
+
+        assert credentials_for(url, one, indexes, env, tmp_path, None) == ("ci", SECRET)
+        assert credentials_for(url, None, indexes, env, tmp_path, None) == ("ci", SECRET)
+
+    def test_an_index_path_matches_whole_segments_only(self, tmp_path: Path) -> None:
+        indexes = AuthorIndexes(
+            uv=[
+                Index("https://ci:a-much-longer-secret@pypi.acme.test/simple", name="main"),
+                Index("https://pypi.acme.test/simple-mirror", name="mirror"),
+            ]
+        )
+        url = "https://pypi.acme.test/simple-mirror/x/x-1.0-py3-none-any.whl"
+        env = {"UV_INDEX_MIRROR_USERNAME": "ci", "UV_INDEX_MIRROR_PASSWORD": SECRET}
+
+        assert credentials_for(url, None, indexes, env, tmp_path, None) == ("ci", SECRET)
+
+    def test_a_netrc_default_login_is_never_sent(self, tmp_path: Path) -> None:
+        write(tmp_path, {"netrc": f"default login ci password {SECRET}\n"})
+        (tmp_path / "netrc").chmod(0o600)
+
+        found = credentials_for(
+            self.URL, None, AuthorIndexes(), {"NETRC": str(tmp_path / "netrc")}, tmp_path, None
+        )
+
+        assert found is None
+
     def test_credentials_never_go_to_another_host(self, tmp_path: Path) -> None:
         indexes = AuthorIndexes(uv=[Index(f"https://ci:{SECRET}@pypi.acme.test/simple")])
         url = "https://files.cdn.test/acme_billing-2.3.1-py3-none-any.whl"

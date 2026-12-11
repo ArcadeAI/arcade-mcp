@@ -39,6 +39,8 @@ from concurrent.futures import ThreadPoolExecutor
 from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any, Literal, cast
+from urllib.parse import unquote, urlsplit
+from urllib.request import url2pathname
 
 from packaging.markers import InvalidMarker, Marker, UndefinedComparison, UndefinedEnvironmentName
 from packaging.tags import Tag, compatible_tags, cpython_tags
@@ -237,12 +239,15 @@ class Package:
     kind: Literal["registry", "vcs", "archive", "directory"]
     index: str | None = None
     wheels: tuple[Mapping[str, Any], ...] = ()
+    sdist_url: str | None = None
 
     @property
     def from_pypi(self) -> bool:
         if self.index:
             return is_pypi(self.index)
         urls = [str(wheel.get("url", "")) for wheel in self.wheels]
+        if self.sdist_url:
+            urls.append(self.sdist_url)
         return bool(urls) and all(is_pypi(url) for url in urls)
 
 
@@ -365,8 +370,17 @@ def _pylock_packages(text: str, target: RunnerTarget) -> list[Package]:
         else:
             index = entry.get("index")
             wheels = tuple(w for w in entry.get("wheels") or [] if isinstance(w, dict))
+            sdist = entry.get("sdist")
+            sdist_url = str(sdist.get("url") or "") if isinstance(sdist, dict) else ""
             packages.append(
-                Package(name, version, "registry", str(index) if index else None, wheels)
+                Package(
+                    name,
+                    version,
+                    "registry",
+                    str(index) if index else None,
+                    wheels,
+                    sdist_url or None,
+                )
             )
     return packages
 
@@ -567,9 +581,15 @@ def plan_bundle(
         package, wheel, file = item
         url = str(wheel["url"])
         dest = workdir / file
-        credentials = credentials_for(url, package.index, indexes, env, home, run_uv)
         try:
-            download(url, dest, credentials)
+            if urlsplit(url).scheme == "file":
+                _copy_local(url, dest)
+            else:
+                download(url, dest, credentials_for(url, package.index, indexes, env, home, run_uv))
+        except LocalWheelError as e:
+            raise BundleRefusedError(
+                f"Can't bundle {package.name} {package.version}: copying {e} failed."
+            ) from e
         except DownloadError as e:
             raise BundleRefusedError(
                 f"Can't bundle {package.name} {package.version}: downloading "
@@ -626,7 +646,7 @@ def _best_wheel(package: Package, rank: Mapping[Tag, int]) -> tuple[Mapping[str,
     best: tuple[int, Mapping[str, Any], str] | None = None
     for wheel in package.wheels:
         url = str(wheel.get("url") or "")
-        file = str(wheel.get("name") or url.rsplit("/", 1)[-1].split("#", 1)[0])
+        file = str(wheel.get("name") or unquote(url.rsplit("/", 1)[-1].split("#", 1)[0]))
         try:
             _, _, _, tags = parse_wheel_filename(file)
         except InvalidWheelFilename:
@@ -695,6 +715,8 @@ def check_wheel_tags(wheels: list[BundledWheel], target: RunnerTarget) -> None:
 def _source_label(package: Package, url: str, indexes: AuthorIndexes) -> str:
     if package.from_pypi:
         return "PyPI"
+    if urlsplit(url).scheme == "file":
+        return "local"
     index = indexes.index_for(package.index or url)
     if index is not None and index.name:
         return index.name
@@ -725,9 +747,9 @@ def credentials_for(
     """
     if index_url and not _same_origin(url, index_url):
         index_url = None
-    index = indexes.index_for(url)
-    if index is None and index_url is not None:
-        index = indexes.index_for(index_url)
+    index = indexes.index_for(index_url) if index_url is not None else None
+    if index is None:
+        index = indexes.index_for(url)
     if index is not None and not _same_origin(url, index.url):
         index = None
     username: str | None = None
@@ -756,9 +778,19 @@ def credentials_for(
     return (username, "") if username else None
 
 
-def _same_origin(a: str, b: str) -> bool:
-    from urllib.parse import urlsplit
+class LocalWheelError(Exception):
+    """A ``file:`` wheel that couldn't be read; its message is the path."""
 
+
+def _copy_local(url: str, dest: Path) -> None:
+    path = Path(url2pathname(urlsplit(url).path))
+    try:
+        shutil.copyfile(path, dest)
+    except OSError as e:
+        raise LocalWheelError(str(path)) from e
+
+
+def _same_origin(a: str, b: str) -> bool:
     pa, pb = urlsplit(a), urlsplit(b)
     return (pa.scheme.lower(), (pa.hostname or "").lower(), pa.port) == (
         pb.scheme.lower(),
@@ -817,11 +849,19 @@ def packed_overrides(project_dir: Path, mode: BundleMode) -> dict[Path, str]:
 
 
 def strip_index_options(text: str) -> str:
-    lines = []
+    """``text`` without its index options, each blanked across its continuation lines."""
+    lines: list[str] = []
+    logical: list[str] = []
     for line in text.splitlines(keepends=True):
-        bare = re.sub(r"(^|\s)#.*", "", line).strip()
-        lines.append("\n" if INDEX_OPTION.match(bare) else line)
-    return "".join(lines)
+        logical.append(line)
+        # As pip reads it: a line with a comment doesn't continue.
+        if re.search(r"\\\r?\n?$", line) and not re.search(r"(^|\s)#", line):
+            continue
+        joined = re.sub(r"\\\r?\n", " ", "".join(logical))
+        bare = re.sub(r"(^|\s)#.*", "", joined).strip()
+        lines += ["\n"] * len(logical) if INDEX_OPTION.match(bare) else logical
+        logical = []
+    return "".join(lines + logical)
 
 
 _HEADER = re.compile(r"^\s*\[\[?\s*([^\]]+?)\s*\]\]?\s*(#.*)?$")
@@ -966,9 +1006,13 @@ def local_versions(python: Path | None) -> dict[str, str] | None:
         )
         versions = json.loads(result.stdout)
     except (OSError, subprocess.SubprocessError, ValueError):
-        return None
+        versions = None
     if not isinstance(versions, dict):
-        return None
+        raise BundleRefusedError(
+            f"Can't bundle dependencies: listing the packages installed in {python} failed, so "
+            "the bundle can't be compared with what the server ran with locally. Check that "
+            "the interpreter runs, and deploy again."
+        )
     return {canonicalize_name(str(k)): str(v) for k, v in versions.items()}
 
 

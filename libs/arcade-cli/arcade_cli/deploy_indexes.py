@@ -125,16 +125,19 @@ class AuthorIndexes:
         return args
 
     def index_for(self, url: str) -> Index | None:
-        """The configured index ``url`` belongs to: same origin, longest matching path."""
+        """The configured index ``url`` belongs to: same origin, most path segments shared."""
         target = _origin(url)
         candidates = [i for i in self.all if _origin(i.url) == target]
         if not candidates:
             return None
-        path = urlsplit(url).path
-        return max(
-            candidates,
-            key=lambda i: (path.startswith(urlsplit(i.url).path.rstrip("/")), len(i.url)),
-        )
+        path = _segments(url)
+
+        def shared(index: Index) -> tuple[bool, int]:
+            own = _segments(index.url)
+            common = len(os.path.commonprefix([path, own]))
+            return common == len(own), common
+
+        return max(candidates, key=shared)
 
     def name_for(self, url: str) -> str | None:
         """The configured name of the index at ``url``, for uv's ``--index name=url``."""
@@ -368,6 +371,10 @@ def is_pypi(url: str | None) -> bool:
     return host in PYPI_HOSTS
 
 
+def _segments(url: str) -> list[str]:
+    return [s for s in urlsplit(url).path.split("/") if s]
+
+
 def _origin(url: str) -> tuple[str, str, int | None]:
     parts = urlsplit(url)
     return (parts.scheme.lower(), (parts.hostname or "").lower(), parts.port)
@@ -391,7 +398,9 @@ def netrc_credentials(url: str, env: Mapping[str, str], home: Path) -> tuple[str
     if not path.is_file():
         return None
     try:
-        entry = netrc.netrc(str(path)).authenticators(urlsplit(url).hostname or "")
+        # The host's own entry only: ``authenticators`` falls back to the ``default`` login,
+        # which would go to any host.
+        entry = netrc.netrc(str(path)).hosts.get(urlsplit(url).hostname or "")
     except (netrc.NetrcParseError, OSError):
         return None
     if entry is None:
