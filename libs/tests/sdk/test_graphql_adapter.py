@@ -425,6 +425,20 @@ class TestGraphQLErrorAdapter:
         assert result.message == "Upstream GraphQL request failed with status code 503."
         assert result.developer_message == "Unknown error"
 
+    def test_client_error_status_keeps_the_fixed_message(self) -> None:
+        """A transport error's text is the HTTP library's status line and URL, not the API's."""
+        exc = DummyTransportServerError(
+            "Client error '400 Bad Request' for url 'https://api.example.com/graphql?token=abc'",
+            code=400,
+        )
+
+        with _patch_loader():
+            result = gql_adapter.GraphQLErrorAdapter().from_exception(exc)
+
+        assert isinstance(result, UpstreamError)
+        assert result.message == "Upstream GraphQL request failed with status code 400."
+        assert "token=abc" in (result.developer_message or "")
+
     # --- Edge cases ---
 
     def test_extract_message_handles_bad_str(self) -> None:
@@ -480,7 +494,9 @@ class TestGqlVersionTolerance:
             result = gql_adapter.GraphQLErrorAdapter().from_exception(exc)
 
         assert isinstance(result, UpstreamError)
-        assert result.message == gql_adapter.REFUSED_MESSAGE
+        assert result.message == (
+            f"{gql_adapter.REFUSED_MESSAGE} The GraphQL API's error message: Entity not found"
+        )
         assert result.status_code == HTTPStatus.NOT_FOUND
         assert result.developer_message == (
             "GraphQL error codes: NOT_FOUND. Message: Entity not found"
@@ -704,7 +720,7 @@ class TestStdioDebugLoggingHelper:
 
 
 class TestQueryErrorAgentMessage:
-    """The agent reads `message`, so the upstream's own error text goes to developer_message."""
+    """The agent reads `message`: the API's text follows the fixed message only for a 4xx."""
 
     @pytest.mark.parametrize(
         ("code", "message_name"),
@@ -713,18 +729,77 @@ class TestQueryErrorAgentMessage:
             ("FORBIDDEN", "REFUSED_MESSAGE"),
             ("NOT_FOUND", "REFUSED_MESSAGE"),
             ("BAD_USER_INPUT", "REFUSED_MESSAGE"),
+            ("GRAPHQL_VALIDATION_FAILED", "REFUSED_MESSAGE"),
             ("UNRECOGNIZED_CODE", "REFUSED_MESSAGE"),
+        ],
+    )
+    def test_client_error_labels_the_api_text_after_the_fixed_message(
+        self, code: str, message_name: str
+    ) -> None:
+        api_text = 'Argument "teamId" has invalid value "ENG-1"'
+        result = _map_query_errors([{"message": api_text, "extensions": {"code": code}}])
+
+        assert result.message == (
+            f"{getattr(gql_adapter, message_name)} The GraphQL API's error message: {api_text}"
+        )
+        assert api_text in (result.developer_message or "")
+
+    @pytest.mark.parametrize(
+        ("code", "message_name"),
+        [
             ("RATELIMITED", "RATE_LIMITED_MESSAGE"),
             ("INTERNAL_SERVER_ERROR", "SERVER_ERROR_MESSAGE"),
         ],
     )
-    def test_each_error_class_gets_a_fixed_message(self, code: str, message_name: str) -> None:
+    def test_server_and_rate_limit_errors_keep_the_fixed_message_only(
+        self, code: str, message_name: str
+    ) -> None:
         result = _map_query_errors([
             {"message": "Lookup on db.internal.example timed out", "extensions": {"code": code}}
         ])
 
         assert result.message == getattr(gql_adapter, message_name)
         assert "db.internal.example" in (result.developer_message or "")
+
+    def test_a_server_error_among_client_errors_keeps_the_fixed_message_only(self) -> None:
+        result = _map_query_errors([
+            {"message": "Not authorized", "extensions": {"code": "FORBIDDEN"}},
+            {
+                "message": "Lookup on db.internal.example failed",
+                "extensions": {"code": "INTERNAL_SERVER_ERROR"},
+            },
+        ])
+
+        assert result.message == gql_adapter.SERVER_ERROR_MESSAGE
+
+    def test_every_error_message_follows_the_label(self) -> None:
+        result = _map_query_errors([
+            {"message": "Entity not found", "extensions": {"code": "NOT_FOUND"}},
+            {"message": "Field 'title' is required", "extensions": {"code": "BAD_USER_INPUT"}},
+        ])
+
+        assert result.message == (
+            f"{gql_adapter.REFUSED_MESSAGE} The GraphQL API's error message: "
+            "Entity not found; Field 'title' is required"
+        )
+
+    def test_errors_without_a_message_get_the_fixed_message_only(self) -> None:
+        result = _map_query_errors([
+            {"extensions": {"code": "NOT_FOUND"}},
+            {"message": "", "extensions": {"code": "NOT_FOUND"}},
+        ])
+
+        assert result.message == gql_adapter.REFUSED_MESSAGE
+
+    def test_errors_without_a_message_leave_the_others_labeled(self) -> None:
+        result = _map_query_errors([
+            {"extensions": {"code": "NOT_FOUND"}},
+            "Entity not found",
+        ])
+
+        assert result.message == (
+            f"{gql_adapter.REFUSED_MESSAGE} The GraphQL API's error message: Entity not found"
+        )
 
     @pytest.mark.parametrize("profile", GQL_VERSION_PROFILES)
     def test_text_of_a_query_error_without_an_errors_payload_stays_off_the_agent(

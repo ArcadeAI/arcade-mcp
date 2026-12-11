@@ -11,9 +11,11 @@ from arcade_core.errors import (
 
 logger = logging.getLogger(__name__)
 
-# Graph's error text can echo request content back, so it never reaches the agent:
-# the agent gets a fixed message per error class, and Graph's text goes to
-# developer_message.
+# The agent gets a fixed message per error class. For a 4xx, Graph's own error message follows
+# it, labeled as Microsoft's: it says what was wrong with the call, often by quoting the call's
+# arguments, and that is what the agent needs to fix it. Server errors and rate limits get the
+# fixed message only, because nothing in Graph's text helps the agent there. Graph's full error
+# always goes to developer_message.
 RATE_LIMITED_MESSAGE = "Microsoft is rate-limiting requests for this account. Retry shortly."
 SERVER_ERROR_MESSAGE = (
     "Microsoft could not complete the request because of a problem on its side. Retry shortly."
@@ -223,12 +225,21 @@ class MicrosoftGraphErrorAdapter:
         else:
             message = REFUSED_MESSAGE
 
+        graph_text = self._graph_error_message(error)
+        if 400 <= status_code < 500 and graph_text:
+            message = f"{message} Microsoft's error message: {graph_text}"
+
         return UpstreamError(
             message=message,
             status_code=status_code,
             developer_message=developer_message,
             extra=extra,
         )
+
+    def _graph_error_message(self, error: Any) -> str:
+        """Return the `error.message` Graph sent in its error body, or "" if it sent none."""
+        text = getattr(getattr(error, "error", None), "message", None)
+        return text.strip() if isinstance(text, str) else ""
 
     def _handle_api_errors(self, exc: Exception, api_error_module: Any) -> ToolRuntimeError | None:
         """Handle APIError and its subclasses."""
