@@ -318,9 +318,8 @@ class TelemetryPassbackMiddleware(Middleware):
         service_name: ``service.name`` reported in the payload's resource.
         tracer_provider: SDK provider whose spans are collected.
         extra_allowed_attributes: Additional span/event attribute keys the
-            operator accepts returning to clients, on any span. Adding
-            ``tool_error_developer_message`` (or similar) exposes data the
-            framework otherwise withholds from callers.
+            operator accepts returning to clients, on any span. Adding a key
+            exposes data the framework otherwise withholds from callers.
         extra_allowed_event_names: Additional span event names to return.
         allow_detailed: Let clients request the full nested span tree with
             ``_meta.otel.traces.detailed: true``. Defaults to ``False``.

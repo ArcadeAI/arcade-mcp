@@ -338,18 +338,18 @@ async def test_request_span_keeps_middleware_name_when_tool_renames_it(make_serv
 
 
 @pytest.mark.asyncio
-async def test_operator_opt_in_to_developer_message(make_server):
-    """Exposing the developer message is possible, but only as an explicit operator choice."""
-    server, session = await make_server(extra_allowed_attributes={"tool_error_developer_message"})
+async def test_operator_opt_in_to_extra_attribute(make_server):
+    """An operator can opt into one more span attribute, and only that one comes through."""
+    server, session = await make_server(extra_allowed_attributes={"tool_error_summary"})
     result = await _call(server, session, detailed=False)
 
     root = _spans(result)["tools/call Billing_ChargeCustomer"]
-    assert DEV_MESSAGE_SECRET in _attr(root, "tool_error_developer_message")
-    # Opting into one key exposes only that key.
+    assert _attr(root, "tool_error_summary").startswith("UPSTREAM_RUNTIME_")
+    assert "tool_inputs_shape" not in _attr_keys(root)
+    # The developer message is never on a span, so opting in can't expose it.
     blob = json.dumps(result)
     for secret in SECRETS:
-        if secret != DEV_MESSAGE_SECRET:
-            assert secret not in blob, f"{secret!r} leaked in passback"
+        assert secret not in blob, f"{secret!r} leaked in passback"
 
 
 @pytest.mark.asyncio
