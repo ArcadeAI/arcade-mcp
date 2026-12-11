@@ -579,10 +579,10 @@ class TestRefusals:
         self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
     ) -> None:
         project = write(tmp_path / "srv", UV_LOCK_PROJECT)
-        monkeypatch.setattr(deploy_bundle.shutil, "which", lambda name: None)
+        monkeypatch.setattr(deploy_bundle, "find_uv", lambda: None)
         bundling = Bundling(mode="private", target=runner_target([runner()], ENGINE))
 
-        with pytest.raises(BundleRefusedError, match="uv isn't on PATH"):
+        with pytest.raises(BundleRefusedError, match=r"uv isn't installed.*`pip install uv`"):
             bundling.build(project, "mcp", python=None, workdir=tmp_path)
 
     def test_a_download_that_doesnt_match_its_published_hash_is_refused(

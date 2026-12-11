@@ -66,6 +66,20 @@ _NO_WHEELS = re.compile(r"Because ([A-Za-z0-9][A-Za-z0-9._-]*)==(\S+) has no usa
 _INDEX_OPTION = INDEX_OPTION
 _INCLUDE = re.compile(r"^(?:-r|--requirement)(?:\s*=\s*|\s+)(\S+)$")
 
+
+def find_uv() -> str | None:
+    """uv on PATH, else the binary of a ``uv`` package installed next to the CLI."""
+    on_path = shutil.which("uv")
+    if on_path:
+        return on_path
+    try:
+        from uv import find_uv_bin
+
+        return str(find_uv_bin())
+    except (ImportError, FileNotFoundError):
+        return None
+
+
 # Runs uv with these arguments in the project directory, with ``stdin`` as its input.
 UvRunner = Callable[[list[str], str, int], subprocess.CompletedProcess[str]]
 
@@ -103,11 +117,11 @@ def check_wheels(
     if source is None:
         return result
     if run_uv is None:
-        uv = shutil.which("uv")
+        uv = find_uv()
         if uv is None:
             result.notes.append(
-                "uv isn't on PATH, so dependencies weren't checked for prebuilt wheels "
-                "for the runner. Install uv to have them checked."
+                "uv isn't installed, so dependencies weren't checked for prebuilt wheels "
+                "for the runner. Install it (`pip install uv`) to have them checked."
             )
             return result
         run_uv = _subprocess_runner(uv, project_dir)

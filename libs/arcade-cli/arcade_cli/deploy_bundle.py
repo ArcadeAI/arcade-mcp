@@ -72,6 +72,7 @@ from arcade_cli.deploy_wheels import (
     _subprocess_runner,
     _uv_platform_suffix,
     author_index_args,
+    find_uv,
 )
 from arcade_cli.start_command import load_toml
 
@@ -1096,11 +1097,11 @@ class Bundling:
         if self.target is None:
             return None
         if run_uv is None:
-            uv = shutil.which("uv")
+            uv = find_uv()
             if uv is None:
                 raise BundleRefusedError(
-                    "Can't bundle dependencies: uv isn't on PATH. Install uv "
-                    "(https://docs.astral.sh/uv/) and deploy again."
+                    "Can't bundle dependencies: uv isn't installed. Install it (`pip install uv`, "
+                    "or see https://docs.astral.sh/uv/) and deploy again."
                 )
             run_uv = _subprocess_runner(uv, project_dir)
         indexes = load_author_indexes(project_dir)
