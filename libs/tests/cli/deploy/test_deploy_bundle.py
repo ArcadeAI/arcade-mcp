@@ -7,6 +7,7 @@ import hashlib
 import io
 import json
 import subprocess
+import sys
 import tarfile
 from dataclasses import dataclass, field
 from pathlib import Path
@@ -24,6 +25,7 @@ from arcade_cli.deploy_bundle import (
     RunnerTarget,
     bundle_mode,
     check_wheel_tags,
+    local_versions,
     prepare_bundling,
     runner_target,
     strip_index_options,
@@ -381,6 +383,24 @@ class TestAll:
         assert uv.calls[0][2] == str(project / "pyproject.toml")
         assert uv.inputs == ["hatchling"]
 
+    def test_a_project_naming_no_build_backend_bundles_pips_default(
+        self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        project = write(
+            tmp_path / "srv",
+            {
+                "pyproject.toml": (
+                    '[project]\nname = "srv"\nversion = "0.1.0"\ndependencies = ["httpx"]\n'
+                ),
+                "server.py": "",
+            },
+        )
+        uv = FakeUv(compile=pylock(Pkg("httpx", "0.28.1", PYPI, ["httpx-0.28.1-py3-none-any.whl"])))
+
+        bundle(project, "all", uv, monkeypatch=monkeypatch)
+
+        assert uv.inputs == ["setuptools>=40.8.0"]
+
 
 class TestTarget:
     def test_an_arm64_runner_gets_linux_aarch64_wheels_never_the_laptops(
@@ -497,6 +517,16 @@ class TestRefusals:
         assert "acme-billing: bundled 2.3.1, local run 2.3.0" in str(e.value)
         assert "acme-geo" not in str(e.value)
 
+    def test_bundling_without_uv_on_path_is_refused_with_a_fix(
+        self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        project = write(tmp_path / "srv", UV_LOCK_PROJECT)
+        monkeypatch.setattr(deploy_bundle.shutil, "which", lambda name: None)
+        bundling = Bundling(mode="private", target=runner_target([runner()], ENGINE))
+
+        with pytest.raises(BundleRefusedError, match="uv isn't on PATH"):
+            bundling.build(project, "mcp", python=None, workdir=tmp_path)
+
     def test_a_download_that_doesnt_match_its_published_hash_is_refused(
         self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
     ) -> None:
@@ -526,6 +556,18 @@ class TestRefusals:
         assert (
             sent["https://files.pythonhosted.org/packages/xx/httpx-0.28.1-py3-none-any.whl"] is None
         )
+
+
+class TestLocalRun:
+    def test_the_interpreters_installed_versions_are_read_by_canonical_name(self) -> None:
+        versions = local_versions(Path(sys.executable))
+
+        assert versions is not None
+        assert versions["pytest"] == pytest.__version__
+
+    def test_no_interpreter_or_one_that_wont_run_gives_no_versions(self, tmp_path: Path) -> None:
+        assert local_versions(None) is None
+        assert local_versions(tmp_path / "missing-python") is None
 
 
 class TestPacking:
