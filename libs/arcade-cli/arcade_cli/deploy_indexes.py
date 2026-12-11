@@ -11,6 +11,7 @@ from __future__ import annotations
 
 import configparser
 import contextlib
+import json
 import netrc
 import os
 import re
@@ -27,9 +28,52 @@ PYPI_INDEX = "https://pypi.org/simple"
 # Hosts that serve public PyPI's files and pages.
 PYPI_HOSTS = frozenset({"pypi.org", "files.pythonhosted.org", "pypi.python.org"})
 
+_INCLUDE = re.compile(r"^(?:-r|--requirement|-c|--constraint)(?:\s*=\s*|\s+)(\S+)$")
 INDEX_OPTION = re.compile(
     r"^(--index-url|-i|--extra-index-url|--find-links|-f|--no-index)(?:\s*=\s*|\s+|$)(\S*)$"
 )
+
+
+# Install files in the bundle
+
+
+def requirements_files(project_dir: Path) -> list[Path]:
+    """requirements.txt, fastmcp.json's requirements file, and their ``-r``/``-c`` includes,
+    inside the project."""
+    root = project_dir.resolve()
+    starts = [root / "requirements.txt"]
+    fastmcp = _fastmcp_requirements(root)
+    if fastmcp is not None:
+        starts.append(fastmcp)
+    found: list[Path] = []
+    for start in starts:
+        _walk_requirements(start, root, found)
+    return found
+
+
+def _walk_requirements(path: Path, root: Path, found: list[Path]) -> None:
+    path = path.resolve()
+    if path in found or not path.is_file() or not path.is_relative_to(root):
+        return
+    found.append(path)
+    text = re.sub(r"\\\r?\n", " ", path.read_text(encoding="utf-8-sig"))
+    for line in text.splitlines():
+        include = _INCLUDE.match(re.sub(r"(^|\s)#.*", "", line).strip())
+        if include:
+            _walk_requirements(path.parent / include.group(1), root, found)
+
+
+def _fastmcp_requirements(root: Path) -> Path | None:
+    path = root / "fastmcp.json"
+    if not path.is_file():
+        return None
+    with contextlib.suppress(ValueError, AttributeError):
+        requirements = (
+            json.loads(path.read_text(encoding="utf-8-sig")).get("environment") or {}
+        ).get("requirements")
+        if isinstance(requirements, str):
+            return root / requirements
+    return None
 
 
 # The author's own index config

@@ -18,6 +18,9 @@ Bundling runs after the local check of the server, in three steps:
    machine's, using the author's own index credentials. Check each wheel's tags against the
    target.
 3. Refuse a bundled version that differs from what the local run used.
+
+Index config is stripped from the packed copy of pyproject.toml and the requirements files,
+so the runner doesn't try to reach the private index. The author's files aren't touched.
 """
 
 from __future__ import annotations
@@ -35,7 +38,7 @@ from collections.abc import Callable, Mapping
 from concurrent.futures import ThreadPoolExecutor
 from dataclasses import dataclass, field
 from pathlib import Path
-from typing import Any, Literal
+from typing import Any, Literal, cast
 
 from packaging.markers import InvalidMarker, Marker, UndefinedComparison, UndefinedEnvironmentName
 from packaging.tags import Tag, compatible_tags, cpython_tags
@@ -49,11 +52,13 @@ from packaging.version import InvalidVersion, Version
 from arcade_cli.context import DeploymentsRunner
 from arcade_cli.deploy_checks import ProjectCheckError, Protocol, declared_specs, install_source
 from arcade_cli.deploy_indexes import (
+    INDEX_OPTION,
     AuthorIndexes,
     env_credentials,
     is_pypi,
     load_author_indexes,
     netrc_credentials,
+    requirements_files,
     strip_userinfo,
     userinfo,
 )
@@ -69,9 +74,15 @@ from arcade_cli.deploy_wheels import (
 from arcade_cli.start_command import load_toml
 
 BundleMode = Literal["off", "private", "all"]
+BUNDLE_MODES: tuple[BundleMode, ...] = ("off", "private", "all")
 
-# The newest vendor/wheels/manifest.json version this CLI writes.
+WHEELS_DIR = "vendor/wheels"
+MANIFEST_PATH = f"{WHEELS_DIR}/manifest.json"
 MANIFEST_VERSION = 1
+# The Engine's caps: the bundle's files uncompressed (project files plus wheels), and the
+# compressed upload. Wheels are zip files already, so the upload cap is the one wheels hit.
+MAX_BUNDLE_BYTES = 256 * 1024 * 1024
+MAX_UPLOAD_BYTES = 16 * 1024 * 1024
 
 # Discovery names architectures as Go and Debian do; wheel tags spell them differently.
 _WHEEL_ARCH = {"amd64": "x86_64", "x86_64": "x86_64", "arm64": "aarch64", "aarch64": "aarch64"}
@@ -79,6 +90,7 @@ _WHEEL_ARCH = {"amd64": "x86_64", "x86_64": "x86_64", "arm64": "aarch64", "aarch
 _RESOLVE_TIMEOUT = 300
 _DOWNLOAD_TIMEOUT = 300
 _DOWNLOAD_WORKERS = 8
+_LARGEST_LISTED = 5
 
 
 class BundleRefusedError(ProjectCheckError):
@@ -133,6 +145,14 @@ class RunnerTarget:
             "python_full_version": f"{self.python}.0",
             "python_version": self.python,
             "sys_platform": "linux",
+        }
+
+    def manifest(self) -> dict[str, str]:
+        return {
+            "python": self.python,
+            "implementation": "cp",
+            "platform": self.platform,
+            "arch": self.arch,
         }
 
 
@@ -193,6 +213,16 @@ def runner_target(runners: list[DeploymentsRunner], engine_url: str) -> RunnerTa
     target = RunnerTarget(python=runner.version, platform=runner.platform, arch=arch)
     _ = target.uv_platform  # Refuses a platform uv can't target, before anything runs.
     return target
+
+
+def bundle_mode(flag: str | None, configured: str | None) -> BundleMode:
+    """The flag wins over the deploy config; neither means ``off``."""
+    mode = (flag or configured or "off").lower()
+    if mode not in BUNDLE_MODES:
+        raise BundleRefusedError(
+            f"--bundle-dependencies {flag!r} isn't a mode: use off, private or all."
+        )
+    return cast(BundleMode, mode)
 
 
 # What the runner installs
@@ -449,7 +479,7 @@ class BundledWheel:
 
 @dataclass
 class BundlePlan:
-    """The wheels bundling downloaded for the runner."""
+    """What bundling packs: the wheels, the manifest, and the files it rewrites."""
 
     mode: BundleMode
     target: RunnerTarget
@@ -460,6 +490,29 @@ class BundlePlan:
     @property
     def wheel_bytes(self) -> int:
         return sum(wheel.size for wheel in self.wheels)
+
+    def manifest(self) -> dict[str, Any]:
+        manifest: dict[str, Any] = {
+            "version": MANIFEST_VERSION,
+            "mode": self.mode,
+            "target": self.target.manifest(),
+            "wheels": [
+                {"name": w.name, "version": w.version, "file": w.file, "sha256": w.sha256}
+                for w in sorted(self.wheels, key=lambda w: w.name)
+            ],
+        }
+        if self.created_by:
+            manifest["created_by"] = self.created_by
+        return manifest
+
+    def manifest_json(self) -> str:
+        return json.dumps(self.manifest(), indent=2) + "\n"
+
+    def files(self) -> dict[str, Path | bytes]:
+        """The bundle members bundling adds, by their path in the project."""
+        files: dict[str, Path | bytes] = {f"{WHEELS_DIR}/{w.file}": w.path for w in self.wheels}
+        files[MANIFEST_PATH] = self.manifest_json().encode()
+        return files
 
 
 class DownloadError(Exception):
@@ -733,6 +786,163 @@ def http_download(url: str, dest: Path, credentials: tuple[str, str] | None) -> 
         raise DownloadError(str(e) or type(e).__name__) from e
 
 
+# The packed copy of the project
+
+
+def packed_overrides(project_dir: Path, mode: BundleMode) -> dict[Path, str]:
+    """The packed text of files bundling rewrites, keyed by resolved path.
+
+    pyproject.toml's ``[tool.uv]`` and the project's uv.toml lose their indexes
+    (``index``, ``index-url``, ``extra-index-url``, ``find-links``, also under ``pip``)
+    and the ``sources`` entries that use those indexes. requirements files lose their index
+    options (``--index-url``, ``--extra-index-url``, ``--find-links``, ``--no-index``): the
+    runner sets its own.
+    """
+    if mode == "off":
+        return {}
+    overrides: dict[Path, str] = {}
+    for name, prefix in (("pyproject.toml", "tool.uv"), ("uv.toml", "")):
+        path = (project_dir / name).resolve()
+        if path.is_file():
+            text = path.read_text(encoding="utf-8-sig")
+            stripped = strip_uv_indexes(text, prefix=prefix, file=name)
+            if stripped != text:
+                overrides[path] = stripped
+    for path in requirements_files(project_dir):
+        text = path.read_text(encoding="utf-8-sig")
+        stripped = strip_index_options(text)
+        if stripped != text:
+            overrides[path] = stripped
+    return overrides
+
+
+def strip_index_options(text: str) -> str:
+    lines = []
+    for line in text.splitlines(keepends=True):
+        bare = re.sub(r"(^|\s)#.*", "", line).strip()
+        lines.append("\n" if INDEX_OPTION.match(bare) else line)
+    return "".join(lines)
+
+
+_HEADER = re.compile(r"^\s*\[\[?\s*([^\]]+?)\s*\]\]?\s*(#.*)?$")
+# uv settings that name an index, at the top of the uv settings or under ``pip``.
+_INDEX_KEYS = ("index-url", "extra-index-url", "find-links")
+
+
+def strip_uv_indexes(text: str, *, prefix: str = "tool.uv", file: str = "pyproject.toml") -> str:
+    """uv settings without their indexes, and without the sources that use them.
+
+    ``prefix`` is where the uv settings sit: ``tool.uv`` in pyproject.toml, the top level
+    in uv.toml. Handles ``[[index]]`` tables, an ``index = [...]`` key, the
+    ``index-url``, ``extra-index-url`` and ``find-links`` keys (also under ``pip``), and
+    ``sources`` entries written as a key or as their own table. Refuses when anything is
+    left that it couldn't remove, rather than pack it.
+    """
+    try:
+        document = _loads_toml(text)
+    except Exception:
+        return text
+    settings = _settings(document, prefix)
+    if not _names_an_index(settings):
+        return text
+    names = {
+        str(entry.get("name"))
+        for entry in settings.get("index") or []
+        if isinstance(entry, dict) and entry.get("name")
+    }
+    using = {
+        canonicalize_name(str(package))
+        for package, spec in (settings.get("sources") or {}).items()
+        if _source_uses(spec, names)
+    }
+    root = prefix
+    pip = f"{prefix}.pip" if prefix else "pip"
+    index_table = f"{prefix}.index" if prefix else "index"
+    sources = f"{prefix}.sources" if prefix else "sources"
+
+    out: list[str] = []
+    table = ""
+    skipping_table = False
+    skipping_value = 0
+    for line in text.splitlines(keepends=True):
+        if skipping_value:
+            skipping_value += _depth(line)
+            continue
+        header = _HEADER.match(line)
+        if header and not line.lstrip().startswith(("'", '"')):
+            table = header.group(1).replace(" ", "")
+            is_array = line.lstrip().startswith("[[")
+            skipping_table = (is_array and table == index_table) or (
+                table.startswith(f"{sources}.")
+                and canonicalize_name(table.removeprefix(f"{sources}.").strip("\"'")) in using
+            )
+            if skipping_table:
+                continue
+        elif skipping_table:
+            continue
+        key = re.match(r"^\s*([A-Za-z0-9_.\"'-]+)\s*=", line)
+        if key and not header:
+            name = key.group(1).strip("\"'")
+            drop = (
+                (table == root and name in ("index", *_INDEX_KEYS))
+                or (table == pip and name in _INDEX_KEYS)
+                or (table == sources and canonicalize_name(name) in using)
+            )
+            if drop:
+                skipping_value = _depth(line)
+                continue
+        out.append(line)
+    stripped = "".join(out)
+
+    try:
+        after = _settings(_loads_toml(stripped), prefix)
+    except Exception as e:
+        raise ProjectCheckError(
+            f"{file}: removing the uv index config from the packed copy failed ({e}). Move "
+            "it to your user uv config, and deploy again."
+        ) from e
+    left = [
+        package
+        for package, spec in (after.get("sources") or {}).items()
+        if _source_uses(spec, names)
+    ]
+    if _names_an_index(after) or left:
+        raise ProjectCheckError(
+            f"{file}: couldn't remove the uv index config from the packed copy "
+            f"({', '.join(left) or 'index settings'}). Write each index as its own [[index]] "
+            'table, one `name = { index = "..." }` line per sources entry, and each setting '
+            "on its own line, or move the index config to your user uv config."
+        )
+    return stripped
+
+
+def _settings(document: dict[str, Any], prefix: str) -> dict[str, Any]:
+    settings: Any = document
+    for part in prefix.split(".") if prefix else []:
+        settings = settings.get(part, {}) if isinstance(settings, dict) else {}
+    return settings if isinstance(settings, dict) else {}
+
+
+def _names_an_index(settings: dict[str, Any]) -> bool:
+    pip: dict[str, Any] = settings["pip"] if isinstance(settings.get("pip"), dict) else {}
+    return bool(
+        settings.get("index")
+        or any(settings.get(key) for key in _INDEX_KEYS)
+        or any(pip.get(key) for key in _INDEX_KEYS)
+    )
+
+
+def _depth(line: str) -> int:
+    """How many brackets and braces ``line`` leaves open (strings aside, roughly)."""
+    code = re.sub(r"\"(?:\\.|[^\"\\])*\"|'[^']*'|#.*", "", line)
+    return code.count("[") + code.count("{") - code.count("]") - code.count("}")
+
+
+def _source_uses(spec: Any, names: set[str]) -> bool:
+    specs = spec if isinstance(spec, list) else [spec]
+    return any(isinstance(s, dict) and s.get("index") in names for s in specs)
+
+
 # The local run's versions
 
 
@@ -762,6 +972,57 @@ def local_versions(python: Path | None) -> dict[str, str] | None:
     return {canonicalize_name(str(k)): str(v) for k, v in versions.items()}
 
 
+# The bundle's size
+
+
+def refuse_oversized(total_bytes: int, upload_bytes: int, plan: BundlePlan) -> None:
+    """Refuse a bundle over either of the Engine's caps, naming the largest wheels."""
+    if total_bytes > MAX_BUNDLE_BYTES:
+        what = f"{_mb(total_bytes)} uncompressed, over the {MAX_BUNDLE_BYTES // 2**20} MiB cap"
+    elif upload_bytes > MAX_UPLOAD_BYTES:
+        what = (
+            f"{_mb(upload_bytes)} compressed, over the {MAX_UPLOAD_BYTES // 2**20} MiB upload "
+            "cap (wheels are compressed already, so they count at about their full size)"
+        )
+    else:
+        return
+    largest = sorted(plan.wheels, key=lambda w: w.size, reverse=True)[:_LARGEST_LISTED]
+    listed = ", ".join(f"{w.name} {w.version} ({_mb(w.size)})" for w in largest)
+    raise BundleRefusedError(
+        f"The bundle is {what}. The largest wheels: {listed}. Bundle only private packages "
+        'with bundle_dependencies = "private", or drop large dependencies.'
+    )
+
+
+def _mb(size: int) -> str:
+    if size < 1_000_000:
+        return f"{size / 1000:.0f} KB"
+    return f"{size / 1_000_000:.1f} MB"
+
+
+def describe(plan: BundlePlan, total_bytes: int | None = None) -> list[str]:
+    """The deploy output for what was bundled."""
+    lines = [f"Bundling dependencies ({plan.mode}) for runner target {plan.target.label}"]
+    width = max((len(f"{w.name} {w.version}") for w in plan.wheels), default=0)
+    source_width = max((len(w.source) for w in plan.wheels), default=0)
+    for wheel in sorted(plan.wheels, key=lambda w: w.name):
+        lines.append(
+            f"  {f'{wheel.name} {wheel.version}':<{width}}    {wheel.source:<{source_width}}    "
+            f"{_mb(wheel.size):>8}   {wheel.file}"
+        )
+    if not plan.wheels:
+        lines.append("  No packages need bundling: every dependency comes from PyPI")
+    if plan.left_for_runner:
+        lines.append(f"  {plan.left_for_runner} other packages install from PyPI on the runner")
+    if total_bytes is not None:
+        lines.append(
+            f"Bundle: {_mb(plan.wheel_bytes)} of wheels, {_mb(total_bytes)} total "
+            f"(caps: {MAX_BUNDLE_BYTES // 2**20} MiB unpacked, "
+            f"{MAX_UPLOAD_BYTES // 2**20} MiB upload)"
+        )
+    return lines
+
+
 # Running it from a deploy
 
 
@@ -771,6 +1032,7 @@ class Bundling:
 
     mode: BundleMode
     target: RunnerTarget | None = None
+    overrides: dict[Path, str] = field(default_factory=dict)
 
     @property
     def enabled(self) -> bool:
@@ -819,6 +1081,27 @@ class Bundling:
             run_uv=run_uv,
             created_by=_created_by(),
         )
+
+
+def prepare_bundling(
+    project_dir: Path,
+    protocol: Protocol,
+    *,
+    flag: str | None,
+    configured: str | None,
+    runners: list[DeploymentsRunner],
+    engine_url: str,
+    keep_index_config: bool = False,
+) -> Bundling:
+    """Settle the mode, the target and the packed copies of the files bundling rewrites.
+
+    ``keep_index_config`` packs the index settings as written: the runner then uses them,
+    so it must be able to reach every index they name.
+    """
+    mode = bundle_mode(flag, configured)
+    target = runner_target(runners, engine_url) if mode != "off" else None
+    overrides = {} if keep_index_config else packed_overrides(project_dir, mode)
+    return Bundling(mode=mode, target=target, overrides=overrides)
 
 
 def _created_by() -> str:

@@ -1,9 +1,13 @@
-"""Bundling a server's dependencies as wheels for the runner: resolve and download."""
+"""Bundling a server's dependencies as wheels for the runner."""
 
 from __future__ import annotations
 
+import base64
 import hashlib
+import io
+import json
 import subprocess
+import tarfile
 from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any
@@ -11,15 +15,23 @@ from typing import Any
 import pytest
 from arcade_cli import deploy_bundle
 from arcade_cli.context import DeploymentsDiscovery, DeploymentsRunner
+from arcade_cli.deploy import create_mcp_bundle
 from arcade_cli.deploy_bundle import (
     BundledWheel,
     BundlePlan,
     BundleRefusedError,
     Bundling,
     RunnerTarget,
+    bundle_mode,
     check_wheel_tags,
+    prepare_bundling,
     runner_target,
+    strip_index_options,
+    strip_uv_indexes,
 )
+from arcade_cli.deploy_checks import ProjectCheckError
+from arcade_cli.deploy_config import DeployConfigError, load_deploy_config
+from arcade_cli.deploy_mcp import pack_with_bundling
 
 ENGINE = "https://engine.test"
 ACME = "https://pypi.acme.test/simple"
@@ -199,6 +211,55 @@ def bundle(
 
 def names(plan: BundlePlan) -> set[str]:
     return {wheel.name for wheel in plan.wheels}
+
+
+def members(archive: str) -> dict[str, bytes]:
+    with tarfile.open(fileobj=io.BytesIO(base64.b64decode(archive)), mode="r:gz") as tar:
+        return {
+            m.name: tar.extractfile(m).read()  # type: ignore[union-attr]
+            for m in tar.getmembers()
+            if m.isfile()
+        }
+
+
+def deploy(
+    project: Path,
+    mode: str | None,
+    uv: FakeUv,
+    *,
+    target_runner: DeploymentsRunner | None = None,
+    downloads: FakeDownloads | None = None,
+    configured: str | None = None,
+    local: dict[str, str] | None = None,
+    keep_index_config: bool = False,
+    monkeypatch: pytest.MonkeyPatch,
+) -> dict[str, bytes]:
+    """Pack ``project`` as an MCP deploy would, with fakes for uv and the network."""
+    monkeypatch.setattr(deploy_bundle, "local_versions", lambda python: local)
+    bundling = prepare_bundling(
+        project,
+        "mcp",
+        flag=mode,
+        configured=configured,
+        runners=[target_runner or runner()],
+        engine_url=ENGINE,
+        keep_index_config=keep_index_config,
+    )
+    downloads = downloads or FakeDownloads()
+    original = Bundling.build
+
+    def build(self: Bundling, *args: Any, **kwargs: Any) -> Any:
+        return original(self, *args, **{**kwargs, "run_uv": uv, "download": downloads})
+
+    monkeypatch.setattr(Bundling, "build", build)
+    archive = pack_with_bundling(
+        bundling, project, "mcp", lambda **packed: create_mcp_bundle(project, None, **packed)
+    )
+    return members(archive)
+
+
+def manifest(files: dict[str, bytes]) -> dict[str, Any]:
+    return json.loads(files["srv/vendor/wheels/manifest.json"])
 
 
 class TestOff:
@@ -465,3 +526,215 @@ class TestRefusals:
         assert (
             sent["https://files.pythonhosted.org/packages/xx/httpx-0.28.1-py3-none-any.whl"] is None
         )
+
+
+class TestPacking:
+    def test_unset_or_off_packs_the_bundle_as_today(
+        self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        project = write(tmp_path / "srv", UV_LOCK_PROJECT)
+        uv = FakeUv(export=LOCKED)
+        today = members(create_mcp_bundle(project))
+
+        for mode in (None, "off"):
+            assert deploy(project, mode, uv, monkeypatch=monkeypatch) == today
+        assert uv.calls == []
+
+    def test_the_wheels_and_a_manifest_are_packed_and_index_config_is_not(
+        self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        project = write(tmp_path / "srv", UV_LOCK_PROJECT)
+        downloads = FakeDownloads()
+
+        files = deploy(
+            project, "private", FakeUv(export=LOCKED), downloads=downloads, monkeypatch=monkeypatch
+        )
+
+        wheels = {n.rsplit("/", 1)[-1] for n in files if n.startswith("srv/vendor/wheels/")}
+        assert wheels == {
+            "acme_billing-2.3.1-py3-none-any.whl",
+            "acme_geo-0.9.0-cp312-cp312-manylinux_2_28_x86_64.whl",
+            "manifest.json",
+        }
+        bundled = manifest(files)
+        assert bundled["version"] == 1
+        assert bundled["mode"] == "private"
+        assert bundled["target"] == {
+            "python": "3.12",
+            "implementation": "cp",
+            "platform": "manylinux_2_41",
+            "arch": "x86_64",
+        }
+        assert {(w["name"], w["version"], w["sha256"]) for w in bundled["wheels"]} == {
+            ("acme-billing", "2.3.1", sha("acme_billing-2.3.1-py3-none-any.whl")),
+            ("acme-geo", "0.9.0", sha("acme_geo-0.9.0-cp312-cp312-manylinux_2_28_x86_64.whl")),
+        }
+        packed = files["srv/pyproject.toml"].decode()
+        assert "tool.uv.index" not in packed
+        assert ACME not in packed
+        assert 'other = { git = "https://github.com/acme/other" }' in packed
+        assert (project / "pyproject.toml").read_text() == UV_LOCK_PROJECT["pyproject.toml"]
+        assert files["srv/uv.lock"] == (project / "uv.lock").read_bytes()
+
+    def test_requirements_index_options_are_stripped_from_the_packed_copy(
+        self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        project = write(
+            tmp_path / "srv",
+            {"requirements.txt": f"--index-url {ACME}\nacme-billing==2.3.1\n", "server.py": ""},
+        )
+        resolved = pylock(
+            Pkg("acme-billing", "2.3.1", None, ["acme_billing-2.3.1-py3-none-any.whl"])
+        )
+        resolved = resolved.replace(
+            "https://files.pythonhosted.org/packages/xx", f"{ACME}/acme-billing"
+        )
+        uv = FakeUv(compile=resolved)
+
+        files = deploy(project, "private", uv, monkeypatch=monkeypatch)
+
+        assert files["srv/requirements.txt"] == b"\nacme-billing==2.3.1\n"
+        assert [w["name"] for w in manifest(files)["wheels"]] == ["acme-billing"]
+        compile_args = uv.calls[0]
+        assert compile_args[compile_args.index("--index-url") + 1] == ACME
+
+    def test_a_bundle_over_the_cap_is_refused_naming_the_cap_and_largest_wheels(
+        self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        monkeypatch.setattr(deploy_bundle, "MAX_BUNDLE_BYTES", 2**20 // 1024)  # 1 KiB
+        project = write(tmp_path / "srv", {**UV_LOCK_PROJECT, "big.bin": "x" * 2048})
+
+        with pytest.raises(BundleRefusedError) as e:
+            deploy(project, "private", FakeUv(export=LOCKED), monkeypatch=monkeypatch)
+
+        assert "over the 0 MiB cap" in str(e.value)
+        assert "acme-geo 0.9.0" in str(e.value)
+
+    def test_a_bundle_over_the_upload_cap_is_refused_before_the_engine_answers_413(
+        self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        monkeypatch.setattr(deploy_bundle, "MAX_UPLOAD_BYTES", 100)
+        project = write(tmp_path / "srv", UV_LOCK_PROJECT)
+
+        with pytest.raises(BundleRefusedError) as e:
+            deploy(project, "private", FakeUv(export=LOCKED), monkeypatch=monkeypatch)
+
+        assert "upload cap" in str(e.value)
+        assert "acme-billing 2.3.1" in str(e.value)
+
+
+class TestMode:
+    @pytest.mark.parametrize(
+        ("flag", "configured", "mode"),
+        [(None, None, "off"), (None, "private", "private"), ("all", "private", "all"),
+         ("off", "all", "off"), ("ALL", None, "all")],
+    )  # fmt: skip
+    def test_the_flag_overrides_the_file(
+        self, flag: str | None, configured: str | None, mode: str
+    ) -> None:
+        assert bundle_mode(flag, configured) == mode
+
+    def test_the_deploy_config_takes_the_setting(self, tmp_path: Path) -> None:
+        write(tmp_path, {"pyproject.toml": '[tool.arcade.deploy]\nbundle_dependencies = "all"\n'})
+
+        assert load_deploy_config(tmp_path).bundle_dependencies == "all"
+
+    def test_the_deploy_config_refuses_another_value(self, tmp_path: Path) -> None:
+        write(tmp_path, {"pyproject.toml": '[tool.arcade.deploy]\nbundle_dependencies = "some"\n'})
+
+        with pytest.raises(DeployConfigError, match="bundle_dependencies"):
+            load_deploy_config(tmp_path)
+
+
+class TestStripping:
+    def test_uv_index_tables_and_their_sources_go(self) -> None:
+        text = (
+            '[project]\nname = "srv"\n\n'
+            '[[tool.uv.index]]\nname = "acme"\nurl = "https://a.test/simple"\nexplicit = true\n\n'
+            '[[tool.uv.index]]\nname = "geo"\nurl = "https://g.test/simple"\n\n'
+            "[tool.uv.sources]\n"
+            'acme-billing = { index = "acme" }\n'
+            'acme-geo = [\n  { index = "geo", marker = "sys_platform == \'linux\'" },\n]\n'
+            'other = { git = "https://github.com/acme/other" }\n\n'
+            '[tool.uv.sources."acme-maps"]\nindex = "acme"\n\n'
+            "[tool.ruff]\nline-length = 100\n"
+        )
+
+        stripped = strip_uv_indexes(text)
+
+        assert "a.test" not in stripped and "g.test" not in stripped
+        assert "acme-billing" not in stripped and "acme-geo" not in stripped
+        assert "acme-maps" not in stripped
+        assert 'other = { git = "https://github.com/acme/other" }' in stripped
+        assert "[tool.ruff]\nline-length = 100\n" in stripped
+
+    def test_an_index_key_under_tool_uv_goes(self) -> None:
+        text = '[tool.uv]\nindex = [\n  { name = "acme", url = "https://a.test/simple" },\n]\npackage = false\n'
+
+        stripped = strip_uv_indexes(text)
+
+        assert "a.test" not in stripped
+        assert "package = false" in stripped
+
+    def test_index_url_settings_go_too(self) -> None:
+        text = (
+            '[tool.uv]\nindex-url = "https://a.test/simple"\n'
+            'extra-index-url = ["https://b.test/simple"]\npackage = false\n\n'
+            '[tool.uv.pip]\nfind-links = ["https://c.test/wheels"]\ngenerate-hashes = true\n'
+        )
+
+        stripped = strip_uv_indexes(text)
+
+        assert "a.test" not in stripped and "b.test" not in stripped and "c.test" not in stripped
+        assert "package = false" in stripped and "generate-hashes = true" in stripped
+
+    def test_the_projects_uv_toml_loses_its_indexes_in_the_packed_copy(
+        self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        uv_toml = (
+            'index-url = "https://mirror.test/simple"\n\n'
+            '[[index]]\nname = "acme"\nurl = "https://pypi.acme.test/simple"\n\n'
+            '[sources]\nacme-billing = { index = "acme" }\n\n'
+            '[pip]\nextra-index-url = ["https://b.test/simple"]\n'
+        )
+        project = write(tmp_path / "srv", {**UV_LOCK_PROJECT, "uv.toml": uv_toml})
+
+        files = deploy(project, "private", FakeUv(export=LOCKED), monkeypatch=monkeypatch)
+
+        packed = files["srv/uv.toml"].decode()
+        for host in ("mirror.test", "pypi.acme.test", "b.test", "acme-billing"):
+            assert host not in packed
+        assert (project / "uv.toml").read_text() == uv_toml
+
+    def test_a_form_it_cant_strip_is_refused_rather_than_packed(self) -> None:
+        text = '[tool]\nuv = { index = [{ name = "acme", url = "https://a.test/simple" }] }\n'
+
+        with pytest.raises(ProjectCheckError, match="couldn't remove"):
+            strip_uv_indexes(text)
+
+    def test_keep_index_config_packs_the_index_settings_as_written(
+        self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        project = write(
+            tmp_path / "srv",
+            {**UV_LOCK_PROJECT, "requirements.txt": f"--index-url {ACME}\nhttpx\n"},
+        )
+
+        files = deploy(
+            project, "private", FakeUv(export=LOCKED), keep_index_config=True,
+            monkeypatch=monkeypatch,
+        )  # fmt: skip
+
+        assert files["srv/pyproject.toml"] == (project / "pyproject.toml").read_bytes()
+        assert files["srv/requirements.txt"] == (project / "requirements.txt").read_bytes()
+        assert [w["name"] for w in manifest(files)["wheels"]] == ["acme-billing", "acme-geo"]
+
+    def test_the_deploy_config_takes_keep_index_config(self, tmp_path: Path) -> None:
+        write(tmp_path, {"pyproject.toml": "[tool.arcade.deploy]\nkeep_index_config = true\n"})
+
+        assert load_deploy_config(tmp_path).keep_index_config is True
+
+    def test_requirements_index_options_go(self) -> None:
+        text = "-i https://a.test/simple\n--extra-index-url=https://b.test\n-f ./wheels\nhttpx\n"
+
+        assert strip_index_options(text) == "\n\n\nhttpx\n"

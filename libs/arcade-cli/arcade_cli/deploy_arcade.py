@@ -15,11 +15,12 @@ them, so it deploys as it did before the config existed.
 from __future__ import annotations
 
 import os
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from pathlib import Path
 
 from arcade_cli.console import console
 from arcade_cli.deploy import DeployRefusedError, deployment_runners
+from arcade_cli.deploy_bundle import Bundling, prepare_bundling
 from arcade_cli.deploy_checks import check_project
 from arcade_cli.deploy_config import (
     DeclaredValues,
@@ -35,8 +36,8 @@ from arcade_cli.deploy_mcp import (
 )
 
 # Settings for an MCP server's start and sign-in: an Arcade server starts from --entrypoint
-# and the Engine calls it through the Arcade worker API. apt_packages isn't one of them: the
-# runner installs those packages for either kind of server.
+# and the Engine calls it through the Arcade worker API. apt_packages, bundle_dependencies
+# and keep_index_config aren't among them: the runner installs packages the same way for either kind of server.
 _MCP_ONLY_SETTINGS = ("command", "path", "api_key", "oauth_client")
 
 
@@ -50,6 +51,8 @@ class ArcadeDeploy:
     values: DeclaredValues | None
     # The project's interpreter for the local check; None with --skip-validate.
     python: Path | None
+    # Dependency bundling, off unless the deploy config or --bundle-dependencies asks.
+    bundling: Bundling = field(default_factory=lambda: Bundling(mode="off"))
 
     @property
     def local_environment(self) -> dict[str, str]:
@@ -69,7 +72,12 @@ class ArcadeDeploy:
 
 
 def prepare_arcade_deploy(
-    project_dir: Path, engine_url: str, *, secrets: str, skip_validate: bool
+    project_dir: Path,
+    engine_url: str,
+    *,
+    secrets: str,
+    skip_validate: bool,
+    bundle_dependencies: str | None = None,
 ) -> ArcadeDeploy:
     """Read the deploy config and check the project; every refusal happens here.
 
@@ -85,7 +93,17 @@ def prepare_arcade_deploy(
     _refuse_mcp_only_settings(config)
     for warning in check_project(project_dir, protocol="arcade", runners=runners):
         console.print(f"[!] {warning}", style="yellow", markup=False)
-    warn_about_missing_wheels(project_dir, "arcade", runners)
+    bundling = prepare_bundling(
+        project_dir,
+        "arcade",
+        flag=bundle_dependencies,
+        configured=config.bundle_dependencies,
+        runners=runners,
+        engine_url=engine_url,
+        keep_index_config=config.keep_index_config,
+    )
+    if bundling.mode != "all":
+        warn_about_missing_wheels(project_dir, "arcade", runners)
 
     values = None
     if config.source:
@@ -96,7 +114,7 @@ def prepare_arcade_deploy(
             console.print(f"✓ Sending {len(values.secrets)} secret(s): {names}", style="green")
 
     python = None if skip_validate else project_python(project_dir)
-    return ArcadeDeploy(config=config, values=values, python=python)
+    return ArcadeDeploy(config=config, values=values, python=python, bundling=bundling)
 
 
 def _refuse_mcp_only_settings(config: DeployConfig) -> None:
@@ -106,5 +124,5 @@ def _refuse_mcp_only_settings(config: DeployConfig) -> None:
             f"{', '.join(present)} in the deploy settings ({config.source}) apply only to MCP "
             "servers. This project depends on arcade-mcp, so it deploys as an Arcade server: "
             "it starts from --entrypoint and Arcade calls it through the Arcade worker API. "
-            "Remove them; environment, secrets and apt_packages still apply."
+            "Remove them; environment, secrets, apt_packages and the bundling settings still apply."
         )

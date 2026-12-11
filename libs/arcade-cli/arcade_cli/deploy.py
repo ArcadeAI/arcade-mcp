@@ -9,6 +9,7 @@ import sys
 import tarfile
 import time
 from collections import deque
+from collections.abc import Mapping
 from pathlib import Path
 from typing import Any, cast
 
@@ -482,7 +483,13 @@ def update_deployment(
         client.close()
 
 
-def create_package_archive(package_dir: Path, runner_settings: str | None = None) -> str:
+def create_package_archive(
+    package_dir: Path,
+    runner_settings: str | None = None,
+    *,
+    replaced: Mapping[Path, str] | None = None,
+    added: Mapping[str, Path | bytes] | None = None,
+) -> str:
     """
     Create a tar.gz archive of the package directory.
 
@@ -490,6 +497,10 @@ def create_package_archive(package_dir: Path, runner_settings: str | None = None
         package_dir: Path to the package directory to archive
         runner_settings: The contents of ``.arcade/deploy.json``, added to the archive
             when given. The project's own copy, a hidden file, is always left behind.
+        replaced: Packed text for project files, by resolved path, in place of their
+            contents (bundling strips index config from them).
+        added: Files to add, by their path in the project, such as bundled wheels. The
+            project's own files under those directories are left behind.
 
     Returns:
         Base64-encoded string of the tar.gz archive bytes
@@ -527,7 +538,7 @@ def create_package_archive(package_dir: Path, runner_settings: str | None = None
             ):
                 return None
 
-        return tarinfo
+        return _without_packed(tarinfo, package_dir.resolve(), replaced, added)
 
     # Create tar.gz archive in memory
     byte_stream = io.BytesIO()
@@ -535,6 +546,7 @@ def create_package_archive(package_dir: Path, runner_settings: str | None = None
         tar.add(package_dir, arcname=package_dir.name, filter=exclude_filter)
         if runner_settings is not None:
             _add_runner_settings(tar, package_dir.name, runner_settings)
+        _add_packed(tar, package_dir.name, package_dir.resolve(), replaced, added)
 
     # Get bytes and encode to base64
     byte_stream.seek(0)
@@ -544,14 +556,21 @@ def create_package_archive(package_dir: Path, runner_settings: str | None = None
     return package_bytes_b64
 
 
-def create_mcp_bundle(project_dir: Path, runner_settings: str | None = None) -> str:
+def create_mcp_bundle(
+    project_dir: Path,
+    runner_settings: str | None = None,
+    *,
+    replaced: Mapping[Path, str] | None = None,
+    added: Mapping[str, Path | bytes] | None = None,
+) -> str:
     """A base64 tar.gz of an MCP server project, as the runner installs and starts it.
 
     Unlike an Arcade archive, it keeps ``uv.lock`` (the runner installs from it) and any
     directory named ``build`` or ``dist``, which may be the server's own package. Hidden
     files (``.env``, ``.git``, ``.venv``), virtual environments, caches and egg-info stay
     behind. ``runner_settings`` becomes ``.arcade/deploy.json``, replacing any copy in the
-    project, since the CLI is its only author.
+    project, since the CLI is its only author. ``replaced`` and ``added`` are as for
+    ``create_package_archive``.
     """
     if not project_dir.is_dir():
         raise ValueError(f"Package directory not found: {project_dir}")
@@ -566,14 +585,69 @@ def create_mcp_bundle(project_dir: Path, runner_settings: str | None = None) -> 
             return None
         if tarinfo.isdir() and (root.joinpath(*relative) / "pyvenv.cfg").is_file():
             return None
-        return tarinfo
+        return _without_packed(tarinfo, root, replaced, added)
 
     byte_stream = io.BytesIO()
     with tarfile.open(fileobj=byte_stream, mode="w:gz") as tar:
         tar.add(root, arcname=project_dir.name, filter=exclude)
         if runner_settings is not None:
             _add_runner_settings(tar, project_dir.name, runner_settings)
+        _add_packed(tar, project_dir.name, root, replaced, added)
     return base64.b64encode(byte_stream.getvalue()).decode("utf-8")
+
+
+def archive_uncompressed_size(archive: str) -> int:
+    """The total size of the files in a base64 tar.gz archive, uncompressed."""
+    with tarfile.open(fileobj=io.BytesIO(base64.b64decode(archive)), mode="r:gz") as tar:
+        return sum(member.size for member in tar.getmembers() if member.isfile())
+
+
+def _without_packed(
+    tarinfo: tarfile.TarInfo,
+    root: Path,
+    replaced: Mapping[Path, str] | None,
+    added: Mapping[str, Path | bytes] | None,
+) -> tarfile.TarInfo | None:
+    """Leave out the project's copy of a file the CLI packs itself."""
+    relative = Path(*Path(tarinfo.name).parts[1:]) if len(Path(tarinfo.name).parts) > 1 else None
+    if relative is None:
+        return tarinfo
+    if replaced and (root / relative) in replaced:
+        return None
+    for path in added or {}:
+        directory = Path(path).parent
+        if relative == Path(path) or (
+            directory != Path(".") and relative.is_relative_to(directory)
+        ):
+            return None
+    return tarinfo
+
+
+def _add_packed(
+    tar: tarfile.TarFile,
+    name: str,
+    root: Path,
+    replaced: Mapping[Path, str] | None,
+    added: Mapping[str, Path | bytes] | None,
+) -> None:
+    now = int(time.time())
+    for path, text in sorted((replaced or {}).items()):
+        _add_bytes(tar, f"{name}/{path.relative_to(root).as_posix()}", text.encode(), now)
+    for relative, content in sorted((added or {}).items()):
+        arcname = f"{name}/{relative}"
+        if isinstance(content, Path):
+            info = tar.gettarinfo(str(content), arcname=arcname)
+            info.mode, info.uid, info.gid, info.uname, info.gname = 0o644, 0, 0, "", ""
+            with content.open("rb") as f:
+                tar.addfile(info, f)
+        else:
+            _add_bytes(tar, arcname, content, now)
+
+
+def _add_bytes(tar: tarfile.TarFile, arcname: str, payload: bytes, mtime: int) -> None:
+    info = tarfile.TarInfo(arcname)
+    info.size, info.mode, info.mtime = len(payload), 0o644, mtime
+    tar.addfile(info, io.BytesIO(payload))
 
 
 def _add_runner_settings(tar: tarfile.TarFile, root: str, runner_settings: str) -> None:
@@ -1028,6 +1102,7 @@ def deploy_server_logic(
     force_no_tls: bool,
     debug: bool,
     provider: str | None = None,
+    bundle_dependencies: str | None = None,
 ) -> None:
     """
     Main logic for deploying an MCP server to Arcade Engine.
@@ -1044,6 +1119,8 @@ def deploy_server_logic(
         force_tls: Force TLS connection
         force_no_tls: Disable TLS connection
         debug: Show debug information
+        bundle_dependencies: ``--bundle-dependencies``: off, private or all, overriding
+            the deploy config; ``None`` leaves it to the deploy config.
     """
     # Step 1: Validate user is logged in
     console.print("\nValidating user is logged in...", style="dim")
@@ -1072,6 +1149,7 @@ def deploy_server_logic(
             debug=debug,
             provider=provider,
             env_file=env_file,
+            bundle_dependencies=bundle_dependencies,
         )
         return
 
@@ -1102,7 +1180,11 @@ def deploy_server_logic(
     from arcade_cli.deploy_arcade import prepare_arcade_deploy
 
     arcade_deploy = prepare_arcade_deploy(
-        current_dir, engine_url, secrets=secrets, skip_validate=skip_validate
+        current_dir,
+        engine_url,
+        secrets=secrets,
+        skip_validate=skip_validate,
+        bundle_dependencies=bundle_dependencies,
     )
     # Without validation there are no tools to read project secrets from.
     if skip_validate and secrets == "auto":
@@ -1171,10 +1253,22 @@ def deploy_server_logic(
 
     # Step 6: Create tar.gz archive of current directory
     console.print("\nCreating deployment package...", style="dim")
+    from arcade_cli.deploy_bundle import BundleRefusedError
+    from arcade_cli.deploy_mcp import pack_with_bundling
+
     try:
-        archive_base64 = create_package_archive(current_dir, arcade_deploy.runner_settings)
+        archive_base64 = pack_with_bundling(
+            arcade_deploy.bundling,
+            current_dir,
+            "arcade",
+            lambda **packed: create_package_archive(
+                current_dir, arcade_deploy.runner_settings, **packed
+            ),
+        )
         archive_size_kb = len(archive_base64) * 3 / 4 / 1024  # base64 is ~4/3 larger
         console.print(f"✓ Package created ({archive_size_kb:.1f} KB)", style="green")
+    except BundleRefusedError:
+        raise
     except Exception as e:
         raise ValueError(f"Failed to create package archive: {e}") from e
 
