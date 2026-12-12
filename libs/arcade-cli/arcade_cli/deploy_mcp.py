@@ -16,6 +16,7 @@ import os
 import re
 import secrets as secrets_module
 import subprocess
+import tempfile
 from collections.abc import Mapping
 from dataclasses import dataclass, replace
 from pathlib import Path
@@ -34,6 +35,7 @@ from arcade_cli.deploy import (
     OAuthClientSettings,
     ToolkitBundle,
     UpdateDeploymentRequest,
+    archive_uncompressed_size,
     check_mcp_deployments,
     create_mcp_bundle,
     deploy_server_to_engine,
@@ -41,6 +43,12 @@ from arcade_cli.deploy import (
     server_already_exists,
     update_deployment,
     watch_rollout,
+)
+from arcade_cli.deploy_bundle import (
+    Bundling,
+    describe,
+    prepare_bundling,
+    refuse_oversized,
 )
 from arcade_cli.deploy_checks import Protocol, check_project, install_source
 from arcade_cli.deploy_config import (
@@ -103,11 +111,13 @@ def deploy_mcp_server(
     debug: bool,
     provider: str | None,
     env_file: Path | None = None,
+    bundle_dependencies: str | None = None,
 ) -> None:
     """Deploy the MCP server in ``project_dir``; every refusal happens before the upload.
 
     ``env_file`` is the .env already loaded into the environment; ``--secrets all`` sends
-    each of its entries.
+    each of its entries. ``bundle_dependencies`` is the ``--bundle-dependencies`` flag,
+    which overrides the deploy config.
     """
     console.print("\nChecking the Arcade Engine can host MCP servers...", style="dim")
     runners = check_mcp_deployments(engine_url)
@@ -119,7 +129,18 @@ def deploy_mcp_server(
         console.print(f"✓ Deploy settings from {config.source}", style="green")
     for warning in check_project(project_dir, protocol="mcp", runners=runners):
         console.print(f"[!] {warning}", style="yellow", markup=False)
-    warn_about_missing_wheels(project_dir, "mcp", runners)
+    bundling = prepare_bundling(
+        project_dir,
+        "mcp",
+        flag=bundle_dependencies,
+        configured=config.bundle_dependencies,
+        runners=runners,
+        engine_url=engine_url,
+        keep_index_config=config.keep_index_config,
+    )
+    if bundling.mode != "all":
+        # In "all" mode bundling itself refuses a dependency without a wheel.
+        warn_about_missing_wheels(project_dir, "mcp", runners)
     values = _values_to_send(config, secrets, env_file)
     if values.secrets:
         names = ", ".join(sorted(values.secrets))
@@ -147,7 +168,12 @@ def deploy_mcp_server(
     )
 
     console.print("\nCreating deployment package...", style="dim")
-    archive = create_mcp_bundle(project_dir, runner_settings_json(config))
+    archive = pack_with_bundling(
+        bundling,
+        project_dir,
+        "mcp",
+        lambda **packed: create_mcp_bundle(project_dir, runner_settings_json(config), **packed),
+    )
     console.print(f"✓ Package created ({len(archive) * 3 / 4 / 1024:.1f} KB)", style="green")
 
     is_update = _send(engine_url, validated, archive, start, values, provider, debug)
@@ -173,6 +199,32 @@ def _print_oauth_callback_url(engine_url: str, server_name: str) -> None:
         style="bold",
     )
     console.print(f"  {callback_url}", markup=False, highlight=False, soft_wrap=True)
+
+
+def pack_with_bundling(
+    bundling: Bundling,
+    project_dir: Path,
+    protocol: Protocol,
+    pack: Any,
+) -> str:
+    """Pack the project, with its dependencies bundled as wheels when bundling is on.
+
+    ``pack`` takes ``replaced`` and ``added`` and returns the base64 archive.
+    """
+    if not bundling.enabled:
+        return str(pack(replaced=None, added=None))
+    with tempfile.TemporaryDirectory(prefix="arcade-wheels-") as workdir:
+        plan = bundling.build(
+            project_dir, protocol, python=find_project_python(project_dir), workdir=Path(workdir)
+        )
+        added = plan.files() if plan is not None else None
+        archive = str(pack(replaced=bundling.overrides or None, added=added))
+    if plan is not None:
+        total = archive_uncompressed_size(archive)
+        refuse_oversized(total, len(archive) * 3 // 4, plan)
+        for line in describe(plan, total):
+            console.print(line, markup=False, highlight=False)
+    return archive
 
 
 def warn_about_missing_wheels(
