@@ -152,6 +152,19 @@ def _apply_strict_mode_recursive(
             if isinstance(definition, dict):
                 _apply_strict_mode_recursive(definition, depth=depth + 1)
 
+    # Pydantic 2.7 and 2.8 wrap annotated or defaulted references in allOf.
+    # Only unwrap a single bare reference, never a genuine intersection.
+    all_of = schema.get("allOf")
+    if (
+        isinstance(all_of, list)
+        and len(all_of) == 1
+        and isinstance(all_of[0], dict)
+        and all_of[0].keys() == {"$ref"}
+        and "$ref" not in schema
+    ):
+        del schema["allOf"]
+        schema.update(all_of[0])
+
     for combiner in ("anyOf", "oneOf", "allOf"):
         if combiner in schema:
             schema[combiner] = [
@@ -167,7 +180,9 @@ def _apply_strict_mode_recursive(
         if "anyOf" in schema:
             raise SchemaConversionError("Cannot combine $ref and anyOf on the same schema")
         schema["anyOf"] = [{"$ref": schema.pop("$ref")}]
-        if optional:
-            schema["anyOf"].append({"type": "null"})
+
+    # A defaulted union can already have an anyOf without a null branch.
+    if optional and "anyOf" in schema and {"type": "null"} not in schema["anyOf"]:
+        schema["anyOf"].append({"type": "null"})
 
     return schema

@@ -1,4 +1,5 @@
 import json
+from typing import Any
 
 import httpx
 import pytest
@@ -27,10 +28,10 @@ def test_described_reference_keeps_annotations_outside_ref() -> None:
         primary: SearchFilter = Field(description="Primary filter")
 
     parameters = convert_to_strict_mode_schema(Query.model_json_schema())
-    assert parameters["properties"]["primary"] == {
-        "description": "Primary filter",
-        "anyOf": [{"$ref": "#/$defs/SearchFilter"}],
-    }
+    primary = parameters["properties"]["primary"]
+    assert "allOf" not in primary and "$ref" not in primary
+    assert primary["description"] == "Primary filter"
+    assert primary["anyOf"] == [{"$ref": "#/$defs/SearchFilter"}]
     validator = Draft202012Validator(parameters)
     validator.validate({"primary": {"category": "pets", "minimum_count": None}})
     assert not validator.is_valid({"primary": None})
@@ -46,10 +47,10 @@ def test_optional_reference_accepts_null_and_restores_default() -> None:
     registry = EvalSuiteToolRegistry()
     registry.add_tool({"name": "Search", "inputSchema": Query.model_json_schema()})
     parameters = registry.list_tools_for_model()[0]["function"]["parameters"]
-    assert parameters["properties"]["fallback"] == {
-        "description": "Fallback filter",
-        "anyOf": [{"$ref": "#/$defs/SearchFilter"}, {"type": "null"}],
-    }
+    fallback = parameters["properties"]["fallback"]
+    assert "allOf" not in fallback and "$ref" not in fallback
+    assert fallback["description"] == "Fallback filter"
+    assert fallback["anyOf"] == [{"$ref": "#/$defs/SearchFilter"}, {"type": "null"}]
     validator = Draft202012Validator(parameters)
     primary = {"category": "food", "minimum_count": None}
     args = {"primary": primary, "fallback": None}
@@ -61,6 +62,42 @@ def test_optional_reference_accepts_null_and_restores_default() -> None:
         "category": "pets",
         "minimum_count": None,
     }
+
+
+def test_single_reference_all_of_matches_direct_reference() -> None:
+    # Exercise both Pydantic representations regardless of the installed version.
+    ref = {"$ref": "#/$defs/SearchFilter"}
+
+    def parameters_for(reference: dict[str, Any]) -> dict[str, Any]:
+        return convert_to_strict_mode_schema({
+            "type": "object",
+            "$defs": {"SearchFilter": SearchFilter.model_json_schema()},
+            "properties": {
+                "primary": {**reference, "description": "Primary filter"},
+                "fallback": {**reference, "default": {"category": "pets"}},
+            },
+            "required": ["primary"],
+        })
+
+    parameters = parameters_for({"allOf": [ref]})
+    assert parameters == parameters_for(ref)
+    Draft202012Validator(parameters).validate({
+        "primary": {"category": "food", "minimum_count": None},
+        "fallback": None,
+    })
+
+
+def test_defaulted_reference_union_accepts_null_once() -> None:
+    class Query(BaseModel):
+        fallback: SearchFilter | str = "all"
+        nullable: SearchFilter | None = None
+
+    parameters = convert_to_strict_mode_schema(Query.model_json_schema())
+    validator = Draft202012Validator(parameters)
+    validator.validate({"fallback": None, "nullable": None})
+    validator.validate({"fallback": "all", "nullable": None})
+    assert not validator.is_valid({"fallback": 1, "nullable": None})
+    assert parameters["properties"]["nullable"]["anyOf"].count({"type": "null"}) == 1
 
 
 @pytest.mark.asyncio
