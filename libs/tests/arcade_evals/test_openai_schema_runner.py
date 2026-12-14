@@ -3,9 +3,11 @@ import json
 import httpx
 import pytest
 from arcade_evals import EvalSuite
+from arcade_evals._evalsuite._openai_schema import convert_to_strict_mode_schema
+from arcade_evals._evalsuite._tool_registry import EvalSuiteToolRegistry
 from jsonschema import Draft202012Validator
 from openai import AsyncOpenAI
-from pydantic import BaseModel
+from pydantic import BaseModel, Field
 
 pytestmark = pytest.mark.evals
 
@@ -18,6 +20,47 @@ class SearchFilter(BaseModel):
 class SearchInput(BaseModel):
     query: str
     filters: list[SearchFilter]
+
+
+def test_described_reference_keeps_annotations_outside_ref() -> None:
+    class Query(BaseModel):
+        primary: SearchFilter = Field(description="Primary filter")
+
+    parameters = convert_to_strict_mode_schema(Query.model_json_schema())
+    assert parameters["properties"]["primary"] == {
+        "description": "Primary filter",
+        "anyOf": [{"$ref": "#/$defs/SearchFilter"}],
+    }
+    validator = Draft202012Validator(parameters)
+    validator.validate({"primary": {"category": "pets", "minimum_count": None}})
+    assert not validator.is_valid({"primary": None})
+
+
+def test_optional_reference_accepts_null_and_restores_default() -> None:
+    class Query(BaseModel):
+        primary: SearchFilter
+        fallback: SearchFilter = Field(
+            default=SearchFilter(category="pets"), description="Fallback filter"
+        )
+
+    registry = EvalSuiteToolRegistry()
+    registry.add_tool({"name": "Search", "inputSchema": Query.model_json_schema()})
+    parameters = registry.list_tools_for_model()[0]["function"]["parameters"]
+    assert parameters["properties"]["fallback"] == {
+        "description": "Fallback filter",
+        "anyOf": [{"$ref": "#/$defs/SearchFilter"}, {"type": "null"}],
+    }
+    validator = Draft202012Validator(parameters)
+    primary = {"category": "food", "minimum_count": None}
+    args = {"primary": primary, "fallback": None}
+    validator.validate(args)
+    validator.validate({"primary": primary, "fallback": primary})
+    assert not validator.is_valid({"primary": primary})
+    assert not validator.is_valid({"primary": None, "fallback": primary})
+    assert registry.normalize_args("Search", args)["fallback"] == {
+        "category": "pets",
+        "minimum_count": None,
+    }
 
 
 @pytest.mark.asyncio

@@ -65,7 +65,9 @@ def convert_to_strict_mode_schema(parameters: dict[str, Any]) -> dict[str, Any]:
     return converted
 
 
-def _apply_strict_mode_recursive(schema: dict[str, Any], *, depth: int = 0) -> dict[str, Any]:
+def _apply_strict_mode_recursive(
+    schema: dict[str, Any], *, depth: int = 0, optional: bool = False
+) -> dict[str, Any]:
     if depth > _MAX_SCHEMA_DEPTH:
         raise SchemaConversionError(
             f"Schema nesting exceeds maximum depth of {_MAX_SCHEMA_DEPTH}. "
@@ -119,7 +121,9 @@ def _apply_strict_mode_recursive(schema: dict[str, Any], *, depth: int = 0) -> d
                 all_param_names.append(param_name)
                 continue
 
-            processed_schema = _apply_strict_mode_recursive(param_schema, depth=depth + 1)
+            processed_schema = _apply_strict_mode_recursive(
+                param_schema, depth=depth + 1, optional=param_name not in required
+            )
 
             # Optional param: add null to type union
             if param_name not in required:
@@ -156,5 +160,14 @@ def _apply_strict_mode_recursive(schema: dict[str, Any], *, depth: int = 0) -> d
                 else option
                 for option in schema[combiner]
             ]
+
+    # OpenAI requires a bare $ref. Keep field annotations on the wrapper and
+    # allow null only at optional uses, never on the shared definition.
+    if "$ref" in schema and (optional or len(schema) > 1):
+        if "anyOf" in schema:
+            raise SchemaConversionError("Cannot combine $ref and anyOf on the same schema")
+        schema["anyOf"] = [{"$ref": schema.pop("$ref")}]
+        if optional:
+            schema["anyOf"].append({"type": "null"})
 
     return schema
