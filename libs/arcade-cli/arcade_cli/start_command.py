@@ -600,11 +600,13 @@ def _wait_for_endpoint(
             raise StartCommandError(
                 f"The server exited with code {code} before answering the MCP handshake. {hint}"
             )
+        ports, ipv6_ports = _owned_loopback_ports(process.pid)
         if port is not None:
-            ports = [port]
-        else:
-            ports, ipv6_ports = _owned_loopback_ports(process.pid)
-            ipv6_only.update(set(ipv6_ports) - set(ports))
+            # Only the port the server was given, and only once the server holds it:
+            # another user's process could bind it first and collect the probe's headers.
+            ports = [p for p in ports if p == port]
+            ipv6_ports = [p for p in ipv6_ports if p == port]
+        ipv6_only.update(set(ipv6_ports) - set(ports))
         for candidate_port in ports:
             if not _is_listening(candidate_port):
                 continue
