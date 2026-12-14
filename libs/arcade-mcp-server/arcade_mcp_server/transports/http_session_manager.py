@@ -4,8 +4,10 @@ Manages HTTP streaming sessions with optional resumability via event store.
 """
 
 import contextlib
+import ipaddress
 import json
 import logging
+import re
 from collections.abc import AsyncIterator
 from http import HTTPStatus
 from typing import Optional
@@ -32,6 +34,11 @@ from arcade_mcp_server.types import (
 )
 
 logger = logging.getLogger(__name__)
+
+
+def _now() -> float:
+    """Clock used to measure session idle time."""
+    return anyio.current_time()
 
 
 def _create_transport_error_response(
@@ -113,6 +120,99 @@ def _validate_origin(request: Request, allowed_origins: list[str] | None) -> Res
         )
 
     return None
+
+
+ALLOWED_HOSTS_SETTING = "MCP_TRANSPORT_ALLOWED_HOSTS"
+
+HOST_NOT_ALLOWED_MESSAGE = (
+    "Forbidden: Host not allowed. This server listens on a loopback address and this Host is "
+    "not in the allowed list (localhost, 127.0.0.1, [::1] and any configured hosts). To "
+    f"reach it through a tunnel or reverse proxy, add that hostname to {ALLOWED_HOSTS_SETTING} "
+    "(or allowed_hosts on MCPApp)."
+)
+
+_PORT = re.compile(r"[0-9]{1,5}")
+
+
+def _split_host(value: str) -> tuple[str, str | None] | None:
+    """Split a Host header value (or an allowed-hosts entry) into (hostname, port).
+
+    The hostname is lowercased and IPv6 brackets are removed, so ``[::1]:8000``
+    becomes ``("::1", "8000")``. Returns None when the value is malformed: anything
+    after ``]`` other than ``:<digits>``, or a non-numeric port.
+    """
+    value = value.strip().lower()
+    if value.startswith("["):
+        end = value.find("]")
+        if end == -1:
+            return None
+        hostname, rest = value[1:end], value[end + 1 :]
+        if not rest:
+            return hostname, None
+        if rest.startswith(":") and _PORT.fullmatch(rest[1:]):
+            return hostname, rest[1:]
+        return None
+    if value.count(":") == 1:
+        hostname, port = value.split(":")
+        return (hostname, port) if _PORT.fullmatch(port) else None
+    # A bare IPv6 address (unbracketed) or a name without a port.
+    return value, None
+
+
+def is_loopback_host(host: str) -> bool:
+    """Return True for ``localhost`` and any loopback IP address (IPv4 or IPv6)."""
+    hostname = host.strip().lower()
+    if hostname.startswith("[") and hostname.endswith("]"):
+        hostname = hostname[1:-1]
+    if hostname == "localhost":
+        return True
+    try:
+        return ipaddress.ip_address(hostname).is_loopback
+    except ValueError:
+        return False
+
+
+def _host_is_allowed(host_header: str | None, allowed_hosts: list[str]) -> bool:
+    if "*" in allowed_hosts:
+        return True
+    parsed = _split_host(host_header) if host_header else None
+    if parsed is None:
+        return False
+    hostname, port = parsed
+    if is_loopback_host(hostname):
+        return True
+    for entry in allowed_hosts:
+        parsed_entry = _split_host(entry)
+        if (
+            parsed_entry is not None
+            and parsed_entry[0] == hostname
+            and (parsed_entry[1] is None or parsed_entry[1] == port)
+        ):
+            return True
+    return False
+
+
+def _validate_host(request: Request, allowed_hosts: list[str] | None) -> Response | None:
+    """Validate the Host header for a server listening on a loopback address.
+
+    Loopback names (``localhost``, ``127.0.0.1``, ``[::1]``) are always accepted, with or
+    without a port. ``allowed_hosts`` adds names: an entry without a port matches any port,
+    an entry with a port matches only that port, and ``"*"`` turns the check off. A missing
+    or malformed Host header is rejected.
+
+    Returns a 403 Response if invalid, None if OK.
+    """
+    host_header = request.headers.get("host")
+    if _host_is_allowed(host_header, list(allowed_hosts or [])):
+        return None
+    logger.warning(
+        "Rejected a request to %s with Host %r: this server listens on a loopback address. "
+        "If the request came through a tunnel or reverse proxy, add its hostname to %s.",
+        request.url.path,
+        (host_header or "")[:255],
+        ALLOWED_HOSTS_SETTING,
+    )
+    return _create_transport_error_response(403, HOST_NOT_ALLOWED_MESSAGE, INVALID_REQUEST)
 
 
 # A response may carry only one allow-origin value, so anything an earlier layer
@@ -252,6 +352,11 @@ class HTTPSessionManager:
         event_store: Optional[EventStore] = None,
         json_response: bool = False,
         stateless: bool = False,
+        bind_host: str | None = None,
+        trusted_hosts: list[str] | None = None,
+        max_sessions: int | None = None,
+        session_timeout_seconds: float | None = None,
+        cleanup_interval_seconds: float = 10,
     ):
         """Initialize HTTP session manager.
 
@@ -260,15 +365,37 @@ class HTTPSessionManager:
             event_store: Optional event store for resumability
             json_response: Whether to use JSON responses instead of SSE
             stateless: If True, creates fresh transport for each request
+            bind_host: The address the HTTP server is bound to. When it is a loopback
+                address, requests whose Host header is not a loopback name (or listed in
+                ``server.allowed_hosts`` / ``trusted_hosts``) are rejected with 403. A
+                non-loopback bind (``0.0.0.0``, ``::``, a LAN address) is not checked. When
+                None (unknown, e.g. the caller runs uvicorn itself), the check applies to
+                each connection that arrives on a loopback address (ASGI ``scope["server"]``).
+            trusted_hosts: Hostnames accepted in addition to ``server.allowed_hosts``,
+                such as the host of the resource server's canonical URL.
+            max_sessions: Most stateful sessions open at once. An ``initialize``
+                past the cap gets 503. None means no cap.
+            session_timeout_seconds: Close a stateful session after this long with
+                no request in flight. None means sessions never expire.
+            cleanup_interval_seconds: How often to look for idle sessions.
         """
         self.server = server
         self.event_store = event_store
         self.json_response = json_response
         self.stateless = stateless
+        self.bind_host = bind_host
+        self.trusted_hosts = list(trusted_hosts or [])
+        self.max_sessions = max_sessions
+        self.session_timeout_seconds = session_timeout_seconds
+        self.cleanup_interval_seconds = cleanup_interval_seconds
 
         # Session tracking (only used if not stateless)
         self._session_creation_lock = anyio.Lock()
         self._server_instances: dict[str, HTTPStreamableTransport] = {}
+        # When each session last finished a request, and how many it has open.
+        # A session with an open request (e.g. a GET stream) is never idle.
+        self._last_activity: dict[str, float] = {}
+        self._active_requests: dict[str, int] = {}
 
         # Task group will be set during lifespan
         self._task_group: Optional[anyio.abc.TaskGroup] = None
@@ -294,8 +421,12 @@ class HTTPSessionManager:
                 )
             self._has_started = True
 
+        self._log_request_validation_settings()
+
         async with anyio.create_task_group() as tg:
             self._task_group = tg
+            if self.session_timeout_seconds is not None and not self.stateless:
+                tg.start_soon(self._run_idle_session_cleanup)
             logger.info("HTTP session manager started")
             try:
                 yield
@@ -304,6 +435,135 @@ class HTTPSessionManager:
                 tg.cancel_scope.cancel()
                 self._task_group = None
                 self._server_instances.clear()
+                self._last_activity.clear()
+                self._active_requests.clear()
+
+    async def _run_idle_session_cleanup(self) -> None:
+        """Close idle sessions every ``cleanup_interval_seconds`` until shutdown."""
+        while True:
+            await anyio.sleep(self.cleanup_interval_seconds)
+            try:
+                await self._close_idle_sessions()
+            except Exception:
+                logger.exception("Idle session cleanup failed")
+
+    async def _close_idle_sessions(self) -> None:
+        """Close every session idle for longer than ``session_timeout_seconds``."""
+        if self.session_timeout_seconds is None:
+            return
+        for session_id in list(self._last_activity):
+            # Check each session right before closing it, not from a snapshot:
+            # terminate() yields, and meanwhile a session can start a request or
+            # finish one (refreshing its timer). No await between check and forget.
+            if not self._is_idle(session_id):
+                continue
+            transport = self._server_instances.get(session_id)
+            self._forget_session(session_id)
+            if transport is not None:
+                logger.info(f"Closing idle session {session_id}")
+                with anyio.CancelScope(shield=True):
+                    await transport.terminate()
+
+    def _is_idle(self, session_id: str) -> bool:
+        last_activity = self._last_activity.get(session_id)
+        if last_activity is None or self.session_timeout_seconds is None:
+            return False
+        if self._active_requests.get(session_id):
+            return False
+        return last_activity < _now() - self.session_timeout_seconds
+
+    def _forget_session(self, session_id: str) -> None:
+        self._server_instances.pop(session_id, None)
+        self._last_activity.pop(session_id, None)
+        self._active_requests.pop(session_id, None)
+
+    async def _handle_session_request(
+        self,
+        session_id: str,
+        transport: HTTPStreamableTransport,
+        scope: Scope,
+        receive: Receive,
+        send: Send,
+    ) -> None:
+        """Pass a request to a session's transport, tracking it for idle expiry."""
+        tracked = self._server_instances.get(session_id) is transport
+        if tracked:
+            self._active_requests[session_id] = self._active_requests.get(session_id, 0) + 1
+        try:
+            await transport.handle_request(scope, receive, send)
+        finally:
+            if tracked and self._server_instances.get(session_id) is transport:
+                self._active_requests[session_id] -= 1
+                self._last_activity[session_id] = _now()
+
+    def _allowed_hosts(self) -> list[str]:
+        return [*(getattr(self.server, "allowed_hosts", None) or []), *self.trusted_hosts]
+
+    def host_check_applies(self, scope: Scope) -> bool:
+        """Whether the Host header is checked for this connection.
+
+        A known bind address decides; otherwise the connection's local address does.
+        """
+        if self.bind_host is not None:
+            return is_loopback_host(self.bind_host)
+        server = scope.get("server")
+        if not server:
+            return False
+        return is_loopback_host(str(server[0]))
+
+    async def reject_disallowed_host(self, scope: Scope, receive: Receive, send: Send) -> bool:
+        """Send a 403 and return True if this request's Host is not allowed."""
+        if not self.host_check_applies(scope):
+            return False
+        host_error = _validate_host(Request(scope, receive), self._allowed_hosts())
+        if host_error is None:
+            return False
+        await host_error(scope, receive, send)
+        return True
+
+    def _log_request_validation_settings(self) -> None:
+        """Log, once at startup, how Origin and Host headers will be checked."""
+        allowed_origins = getattr(self.server, "allowed_origins", None)
+        if allowed_origins and "*" in allowed_origins:
+            logger.warning(
+                "allowed_origins contains '*': any website the user visits can send requests "
+                "to this MCP server from their browser. List the origins that need access "
+                "instead (MCP_TRANSPORT_ALLOWED_ORIGINS or allowed_origins on MCPApp)."
+            )
+
+        configured_hosts = getattr(self.server, "allowed_hosts", None)
+        if self.bind_host is not None and not is_loopback_host(self.bind_host):
+            if configured_hosts:
+                logger.warning(
+                    "allowed_hosts is set but the server is bound to %s, which is not a "
+                    "loopback address, so the Host header is not checked. allowed_hosts "
+                    "applies to loopback binds only.",
+                    self.bind_host,
+                )
+            return
+        allowed_hosts = self._allowed_hosts()
+        if self.bind_host is None:
+            if "*" in allowed_hosts:
+                logger.warning(
+                    "Host header validation is off (allowed_hosts contains '*') for "
+                    "connections on a loopback address."
+                )
+            return
+        if "*" in allowed_hosts:
+            logger.warning(
+                "Host header validation is off (allowed_hosts contains '*') although the server "
+                "is bound to loopback address %s.",
+                self.bind_host,
+            )
+            return
+        accepted = ", ".join(["localhost", "127.0.0.1", "[::1]", *allowed_hosts])
+        logger.info(
+            "Bound to loopback address %s, so MCP requests must use one of these hosts: %s. "
+            "To reach this server through a tunnel or reverse proxy, add its hostname to %s.",
+            self.bind_host,
+            accepted,
+            ALLOWED_HOSTS_SETTING,
+        )
 
     async def handle_request(
         self,
@@ -323,7 +583,13 @@ class HTTPSessionManager:
 
         request = Request(scope, receive)
 
-        # --- Origin validation (ALL methods, before anything else) ---
+        # --- Host validation on a loopback bind (ALL methods, before anything else) ---
+        # Guards against DNS rebinding: a request routed to 127.0.0.1 under a foreign
+        # hostname carries that hostname in Host, whether or not it has an Origin.
+        if await self.reject_disallowed_host(scope, receive, send):
+            return
+
+        # --- Origin validation (ALL methods) ---
         allowed_origins = getattr(self.server, "allowed_origins", None)
         origin_error = _validate_origin(request, allowed_origins)
         if origin_error is not None:
@@ -504,13 +770,14 @@ class HTTPSessionManager:
 
         if self._task_group is None:
             raise RuntimeError("Task group not initialized")
-        await self._task_group.start(run_stateless_server)
-
-        # Handle the HTTP request (replay body so inner Request() can read it)
-        await http_transport.handle_request(scope, inner_receive, send)
-
-        # Terminate the transport
-        await http_transport.terminate()
+        try:
+            await self._task_group.start(run_stateless_server)
+            # Replay the body so the inner Request() can read it.
+            await http_transport.handle_request(scope, inner_receive, send)
+        finally:
+            # The request's cancellation must not interrupt stream cleanup.
+            with anyio.CancelScope(shield=True):
+                await http_transport.terminate()
 
     async def _handle_stateful_request(
         self,
@@ -570,13 +837,38 @@ class HTTPSessionManager:
         if request_mcp_session_id and request_mcp_session_id in self._server_instances:
             transport = self._server_instances[request_mcp_session_id]
             logger.debug("Session already exists, handling request directly")
-            await transport.handle_request(scope, inner_receive, send)
+            await self._handle_session_request(
+                request_mcp_session_id, transport, scope, inner_receive, send
+            )
             return
 
         if request_mcp_session_id is None:
+            # Only initialize starts a session. Anything else without a session
+            # id is rejected here, before a transport is created for it.
+            if not is_initialize:
+                response = _create_transport_error_response(
+                    HTTPStatus.BAD_REQUEST, "Bad Request: Missing session ID"
+                )
+                await response(scope, receive, send)
+                return
+
             # New session case
             logger.debug("Creating new transport")
             async with self._session_creation_lock:
+                if (
+                    self.max_sessions is not None
+                    and len(self._server_instances) >= self.max_sessions
+                ):
+                    logger.warning(
+                        f"Rejecting new session: {self.max_sessions} sessions already open"
+                    )
+                    response = _create_transport_error_response(
+                        HTTPStatus.SERVICE_UNAVAILABLE,
+                        "Service Unavailable: Too many open sessions",
+                    )
+                    await response(scope, receive, send)
+                    return
+
                 new_session_id = uuid4().hex
                 http_transport = HTTPStreamableTransport(
                     mcp_session_id=new_session_id,
@@ -587,6 +879,7 @@ class HTTPSessionManager:
                 if http_transport.mcp_session_id is None:
                     raise RuntimeError("MCP session ID not set")
                 self._server_instances[http_transport.mcp_session_id] = http_transport
+                self._last_activity[http_transport.mcp_session_id] = _now()
                 logger.info(f"Created new transport with session ID: {new_session_id}")
 
                 # Define the server runner
@@ -619,28 +912,25 @@ class HTTPSessionManager:
                                 exc_info=True,
                             )
                         finally:
-                            # Clean up on crash
-                            if (
-                                http_transport.mcp_session_id
-                                and http_transport.mcp_session_id in self._server_instances
-                                and not http_transport.is_terminated
-                            ):
-                                logger.info(
-                                    f"Cleaning up crashed session {http_transport.mcp_session_id}"
-                                )
-                                del self._server_instances[http_transport.mcp_session_id]
+                            # The session ended (DELETE, crash, or idle expiry):
+                            # drop it so it stops holding memory.
+                            if self._server_instances.get(new_session_id) is http_transport:
+                                logger.info(f"Removing ended session {new_session_id}")
+                                self._forget_session(new_session_id)
 
                 if self._task_group is None:
                     raise RuntimeError("Task group not initialized")
                 await self._task_group.start(run_server)
 
-                # Handle the HTTP request (replay body so inner Request() can
-                # read it on ASGI hosts that do not buffer receive()).
-                await http_transport.handle_request(scope, inner_receive, send)
+            # Handle the HTTP request (replay body so inner Request() can
+            # read it on ASGI hosts that do not buffer receive()).
+            await self._handle_session_request(
+                new_session_id, http_transport, scope, inner_receive, send
+            )
         else:
-            # Invalid session ID
-            response = Response(
-                "Bad Request: No valid session ID provided",
-                status_code=HTTPStatus.BAD_REQUEST,
+            # Unknown, expired, or deleted session. 404 tells the client to
+            # start a new session (MCP spec, Session Management).
+            response = _create_transport_error_response(
+                HTTPStatus.NOT_FOUND, "Not Found: Invalid or expired session ID"
             )
             await response(scope, receive, send)
