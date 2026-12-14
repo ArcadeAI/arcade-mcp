@@ -5,6 +5,8 @@ from __future__ import annotations
 import json
 import shutil
 import subprocess
+import sys
+import types
 from dataclasses import dataclass, field
 from pathlib import Path
 
@@ -360,15 +362,49 @@ class TestWhichRunner:
     def test_without_uv_the_check_is_skipped_with_a_note(
         self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
     ) -> None:
-        monkeypatch.setattr(deploy_wheels.shutil, "which", lambda name: None)
+        monkeypatch.setattr(deploy_wheels, "find_uv", lambda: None)
 
         result = check_wheels(project(tmp_path), protocol="mcp", runners=[MUSL])
 
         assert result.warnings == []
         assert result.notes == [
-            "uv isn't on PATH, so dependencies weren't checked for prebuilt wheels for the "
-            "runner. Install uv to have them checked."
+            "uv isn't installed, so dependencies weren't checked for prebuilt wheels for the "
+            "runner. Install it (`pip install uv`) to have them checked."
         ]
+
+
+class TestFindingUv:
+    def test_uv_on_path_is_used(self, monkeypatch: pytest.MonkeyPatch) -> None:
+        monkeypatch.setattr(deploy_wheels.shutil, "which", lambda name: "/usr/local/bin/uv")
+
+        assert deploy_wheels.find_uv() == "/usr/local/bin/uv"
+
+    def test_uv_installed_with_pip_next_to_the_cli_is_used_when_not_on_path(
+        self, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        monkeypatch.setattr(deploy_wheels.shutil, "which", lambda name: None)
+        monkeypatch.setitem(
+            sys.modules, "uv", types.SimpleNamespace(find_uv_bin=lambda: "/venv/bin/uv")
+        )
+
+        assert deploy_wheels.find_uv() == "/venv/bin/uv"
+
+    def test_no_uv_anywhere_is_none(self, monkeypatch: pytest.MonkeyPatch) -> None:
+        monkeypatch.setattr(deploy_wheels.shutil, "which", lambda name: None)
+        monkeypatch.setitem(sys.modules, "uv", None)
+
+        assert deploy_wheels.find_uv() is None
+
+    def test_a_uv_package_without_its_binary_is_none(
+        self, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        def missing() -> str:
+            raise FileNotFoundError
+
+        monkeypatch.setattr(deploy_wheels.shutil, "which", lambda name: None)
+        monkeypatch.setitem(sys.modules, "uv", types.SimpleNamespace(find_uv_bin=missing))
+
+        assert deploy_wheels.find_uv() is None
 
 
 @pytest.mark.deploy_matrix

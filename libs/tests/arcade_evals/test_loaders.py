@@ -193,7 +193,9 @@ class TestLoadFromHttp:
 
         mock_session = AsyncMock()
         mock_session.initialize = AsyncMock()
-        mock_session.list_tools = AsyncMock(return_value=MagicMock(nextCursor=None, tools=[mock_tool1, mock_tool2]))
+        mock_session.list_tools = AsyncMock(
+            return_value=MagicMock(nextCursor=None, tools=[mock_tool1, mock_tool2])
+        )
 
         mock_client_session_cls = MagicMock()
         mock_client_session_cls.return_value.__aenter__ = AsyncMock(return_value=mock_session)
@@ -580,7 +582,9 @@ class TestToolsCache:
 
         mock_session = AsyncMock()
         mock_session.initialize = AsyncMock()
-        mock_session.list_tools = AsyncMock(return_value=MagicMock(nextCursor=None, tools=[mock_tool]))
+        mock_session.list_tools = AsyncMock(
+            return_value=MagicMock(nextCursor=None, tools=[mock_tool])
+        )
 
         mock_client_session_cls = MagicMock()
         mock_client_session_cls.return_value.__aenter__ = AsyncMock(return_value=mock_session)
@@ -620,7 +624,9 @@ class TestToolsCache:
 
         mock_session = AsyncMock()
         mock_session.initialize = AsyncMock()
-        mock_session.list_tools = AsyncMock(return_value=MagicMock(nextCursor=None, tools=[mock_tool]))
+        mock_session.list_tools = AsyncMock(
+            return_value=MagicMock(nextCursor=None, tools=[mock_tool])
+        )
 
         mock_client_session_cls = MagicMock()
         mock_client_session_cls.return_value.__aenter__ = AsyncMock(return_value=mock_session)
