@@ -474,12 +474,23 @@ class TestConvertMessagesToAnthropicHelper:
         assert content_blocks[1]["name"] == "search"
         assert content_blocks[1]["input"] == {"q": "cats"}
 
-    def test_assistant_with_empty_content_and_tool_calls(self) -> None:
-        """Test that empty/None content is not included when tool_calls are present."""
+    @pytest.mark.parametrize(
+        "content",
+        [
+            "",
+            " \t\n",
+            [{"type": "text", "text": "\n "}],
+            [{"type": "refusal", "refusal": " \t"}],
+        ],
+    )
+    def test_assistant_with_empty_content_and_tool_calls(
+        self, content: str | list[dict[str, str]]
+    ) -> None:
+        """A tool call needs no text block when its accompanying text is blank."""
         messages = [
             {
                 "role": "assistant",
-                "content": "",  # Empty string
+                "content": content,
                 "tool_calls": [
                     {
                         "id": "call_abc",
@@ -804,7 +815,8 @@ class TestAnthropicMessageConversion:
                     "role": "assistant",
                     "content": [
                         {"type": "refusal", "refusal": "I cannot search private sources."},
-                        {"type": "text", "text": "Let me check the latest results."},
+                        {"type": "text", "text": "\n"},
+                        {"type": "text", "text": "  Let me check the latest results.\n"},
                     ],
                     "tool_calls": [
                         {
@@ -827,7 +839,7 @@ class TestAnthropicMessageConversion:
             "role": "assistant",
             "content": [
                 {"type": "text", "text": "I cannot search private sources."},
-                {"type": "text", "text": "Let me check the latest results."},
+                {"type": "text", "text": "  Let me check the latest results.\n"},
                 {
                     "type": "tool_use",
                     "id": "call_search",

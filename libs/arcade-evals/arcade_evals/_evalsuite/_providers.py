@@ -65,7 +65,7 @@ def convert_messages_to_anthropic(messages: list[dict[str, Any]]) -> list[dict[s
                 content_blocks: list[dict[str, Any]] = []
 
                 text_content = msg.get("content")
-                if isinstance(text_content, str) and text_content:
+                if isinstance(text_content, str) and text_content.strip():
                     content_blocks.append({"type": "text", "text": text_content})
                 elif isinstance(text_content, list):
                     for part in text_content:
@@ -78,7 +78,7 @@ def convert_messages_to_anthropic(messages: list[dict[str, Any]]) -> list[dict[s
                             text = part.get("refusal")
                         else:
                             continue
-                        if isinstance(text, str) and text:
+                        if isinstance(text, str) and text.strip():
                             content_blocks.append({"type": "text", "text": text})
 
                 # Add tool_use blocks
