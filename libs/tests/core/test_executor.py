@@ -1,6 +1,8 @@
+from dataclasses import dataclass
 from typing import Annotated
 
 import pytest
+from arcade_core import executor as executor_module
 from arcade_core.catalog import ToolCatalog
 from arcade_core.errors import (
     ContextRequiredToolError,
@@ -15,6 +17,16 @@ from arcade_tdk import tool
 from arcade_tdk.errors import (
     RetryableToolError,
     ToolExecutionError,
+)
+from pydantic import (
+    AliasChoices,
+    BaseModel,
+    ConfigDict,
+    Field,
+    PlainSerializer,
+    computed_field,
+    field_serializer,
+    field_validator,
 )
 from typing_extensions import TypedDict
 
@@ -440,3 +452,319 @@ async def test_input_validation_error_does_not_leak_input_values():
     assert output.error.stacktrace is None
     assert secret not in output.model_dump_json()
     assert "12345" not in output.model_dump_json()
+
+
+# ---- Rejected outputs are not echoed back ----
+
+SECRET_SSN = "123-45-6789"
+
+
+class CustomerRecord(TypedDict):
+    name: str
+    ssn: int
+
+
+@tool
+def customer_passthrough_tool() -> Annotated[CustomerRecord, "An upstream customer record"]:
+    """Pass an upstream record through; its ssn is not the declared int."""
+    return {"name": "Alice", "ssn": SECRET_SSN}  # type: ignore[typeddict-item]
+
+
+@tool
+def scores_by_name_tool() -> Annotated[dict[str, int], "Scores keyed by person"]:
+    """Pass through a mapping whose keys are user data and whose values are not ints."""
+    return {"jane_doe_ssn_987654321": "high", "john_roe_ssn_123123123": "low"}  # type: ignore[dict-item]
+
+
+class AliasedRecord(BaseModel):
+    ssn_number: int = Field(alias="SSN")
+    tax_id: int = Field(default=0, validation_alias=AliasChoices("taxId", "tax_id"))
+
+
+@tool
+def aliased_record_tool() -> Annotated[AliasedRecord, "A record with aliased fields"]:
+    """Pass through a record whose aliased fields have the wrong type."""
+    return {"SSN": SECRET_SSN, "taxId": "987-65-4321"}  # type: ignore[return-value]
+
+
+class LookedUpRecord(BaseModel):
+    ssn: str
+
+    @field_validator("ssn")
+    @classmethod
+    def look_up(cls, value: str) -> str:
+        # Raises KeyError, whose text is the value itself, and Pydantic does not wrap it.
+        return {"known": "ok"}[value]
+
+
+@tool
+def output_validator_key_error_tool() -> Annotated[LookedUpRecord, "A looked-up record"]:
+    """Return a record whose output validator raises KeyError."""
+    return {"ssn": SECRET_SSN}  # type: ignore[return-value]
+
+
+class _Uncomparable:
+    def __eq__(self, other: object) -> bool:
+        raise ValueError("cannot compare")
+
+    __hash__ = object.__hash__
+
+
+class WeirdDefaultRecord(BaseModel):
+    model_config = ConfigDict(arbitrary_types_allowed=True)
+
+    ssn: int
+    settings: dict = {"type": _Uncomparable()}
+
+
+@tool
+def weird_default_tool() -> Annotated[WeirdDefaultRecord, "A record with an odd default"]:
+    """Return a record whose schema holds a default the schema walk cannot compare."""
+    return {"ssn": SECRET_SSN}  # type: ignore[return-value]
+
+
+class RetryOnLookupRecord(BaseModel):
+    ssn: str
+
+    @field_validator("ssn")
+    @classmethod
+    def look_up(cls, value: str) -> str:
+        raise RetryableToolError(
+            "Record not found", "lookup missed", "Ask the user for the record number", 500
+        )
+
+
+@tool
+def output_validator_retry_tool() -> Annotated[RetryOnLookupRecord, "A looked-up record"]:
+    """Return a record whose output validator raises a retryable tool error."""
+    return {"ssn": SECRET_SSN}  # type: ignore[return-value]
+
+
+class KeyedSerializerRecord(BaseModel):
+    ssn: str
+
+    @field_serializer("ssn")
+    def mask(self, value: str) -> str:
+        # Raises KeyError, whose text is the value itself.
+        return {"known": "ok"}[value]
+
+
+@tool
+def output_serializer_key_error_tool() -> Annotated[KeyedSerializerRecord, "A masked record"]:
+    """Return a record whose field serializer raises KeyError."""
+    return {"ssn": SECRET_SSN}  # type: ignore[return-value]
+
+
+class ComputedRecord(BaseModel):
+    ssn: str
+
+    @computed_field  # type: ignore[prop-decorator]
+    @property
+    def ssn_digits(self) -> int:
+        return int(self.ssn)
+
+
+@tool
+def output_computed_field_error_tool() -> Annotated[ComputedRecord, "A computed record"]:
+    """Return a record whose computed field raises ValueError naming the value."""
+    return {"ssn": SECRET_SSN}  # type: ignore[return-value]
+
+
+class PlainSerializerRecord(BaseModel):
+    ssn: Annotated[str, PlainSerializer(lambda value: int(value))]
+
+
+@tool
+def output_plain_serializer_error_tool() -> Annotated[PlainSerializerRecord, "A record"]:
+    """Return a record whose plain serializer raises ValueError naming the value."""
+    return {"ssn": SECRET_SSN}  # type: ignore[return-value]
+
+
+class RetryOnSerializeRecord(BaseModel):
+    ssn: str
+
+    @computed_field  # type: ignore[prop-decorator]
+    @property
+    def ssn_digits(self) -> int:
+        raise RetryableToolError("Record not ready", "still loading", "Try again in a moment", 500)
+
+
+@tool
+def output_serializer_retry_tool() -> Annotated[RetryOnSerializeRecord, "A record"]:
+    """Return a record whose computed field raises a retryable tool error."""
+    return {"ssn": SECRET_SSN}  # type: ignore[return-value]
+
+
+for leak_tool in (
+    customer_passthrough_tool,
+    scores_by_name_tool,
+    aliased_record_tool,
+    output_validator_key_error_tool,
+    weird_default_tool,
+    output_validator_retry_tool,
+    output_serializer_key_error_tool,
+    output_computed_field_error_tool,
+    output_plain_serializer_error_tool,
+    output_serializer_retry_tool,
+):
+    catalog.add_tool(leak_tool, "LeakToolkit")
+
+
+async def _run_tool(func, **inputs) -> ToolCallOutput:
+    definition = catalog.find_tool_by_func(func)
+    full_tool = catalog.get_tool(definition.get_fully_qualified_name())
+    return await ToolExecutor.run(
+        func=func,
+        definition=definition,
+        input_model=full_tool.input_model,
+        output_model=full_tool.output_model,
+        context=ToolContext(),
+        **inputs,
+    )
+
+
+def _assert_absent(output: ToolCallOutput, *values: str) -> None:
+    assert output.error is not None
+    for value in values:
+        assert value not in output.error.message
+        assert value not in (output.error.developer_message or "")
+        assert value not in (output.error.stacktrace or "")
+        assert value not in output.model_dump_json()
+
+
+@pytest.mark.asyncio
+async def test_output_validation_error_does_not_leak_output_values():
+    """Pydantic's error text repeats the rejected value. A tool output that fails
+    its declared schema must not put that value in message, developer_message or
+    the stacktrace, but must still name the failing field and error type."""
+    output = await _run_tool(customer_passthrough_tool)
+
+    assert output.error is not None
+    assert output.error.kind == ErrorKind.TOOL_RUNTIME_BAD_OUTPUT_VALUE
+    _assert_absent(output, SECRET_SSN)
+    assert "result.ssn[int_parsing]" in output.error.developer_message
+    # The rejected ValidationError is not chained, so there is no traceback to leak it.
+    assert output.error.stacktrace is None
+
+
+@pytest.mark.asyncio
+async def test_output_validation_error_does_not_leak_dict_keys():
+    """A dict key from the output is data too. Only names declared in the output
+    schema are reported; other location parts are shown as ``*``, once."""
+    output = await _run_tool(scores_by_name_tool)
+
+    _assert_absent(output, "jane_doe_ssn_987654321", "john_roe_ssn_123123123", "high", "low")
+    assert output.error.developer_message.count("result.*[int_parsing]") == 1
+
+
+@pytest.mark.asyncio
+async def test_output_validation_error_keeps_declared_aliases():
+    """Locations use a field's alias. A declared alias (plain or AliasChoices) is
+    part of the schema, so it is reported by name; the values are not."""
+    output = await _run_tool(aliased_record_tool)
+
+    _assert_absent(output, SECRET_SSN, "987-65-4321")
+    assert "result.SSN[int_parsing]" in output.error.developer_message
+    assert "result.taxId[int_parsing]" in output.error.developer_message
+
+
+@pytest.mark.asyncio
+async def test_output_validator_exception_does_not_leak_output_values():
+    """A validator exception Pydantic does not wrap (here a KeyError, whose text
+    is the value) is reported by its type only, as on the input side."""
+    output = await _run_tool(output_validator_key_error_tool)
+
+    assert output.error is not None
+    assert output.error.kind == ErrorKind.TOOL_RUNTIME_BAD_OUTPUT_VALUE
+    _assert_absent(output, SECRET_SSN)
+    assert "Output validator raised KeyError" in output.error.developer_message
+    assert output.error.stacktrace is None
+
+
+@pytest.mark.asyncio
+async def test_output_error_summary_failure_does_not_leak_output_values():
+    """If summarizing the error fails, a placeholder is reported instead of an
+    exception that would carry the ValidationError (and the value) as context."""
+    output = await _run_tool(weird_default_tool)
+
+    assert output.error is not None
+    assert output.error.kind == ErrorKind.TOOL_RUNTIME_BAD_OUTPUT_VALUE
+    _assert_absent(output, SECRET_SSN)
+    assert "result.ssn[int_parsing]" in output.error.developer_message
+
+
+@pytest.mark.asyncio
+async def test_output_error_summary_falls_back_to_placeholder(monkeypatch):
+    def broken(model):
+        raise RuntimeError("schema walk failed")
+
+    monkeypatch.setattr(executor_module, "_declared_names", broken)
+    output = await _run_tool(customer_passthrough_tool)
+
+    assert output.error is not None
+    assert output.error.kind == ErrorKind.TOOL_RUNTIME_BAD_OUTPUT_VALUE
+    _assert_absent(output, SECRET_SSN)
+    assert "<unavailable>" in output.error.developer_message
+
+
+@dataclass
+class _DataclassItem:
+    item_code: int
+
+
+class _ModelWithDataclass(BaseModel):
+    items: list[_DataclassItem]
+
+
+def test_declared_names_include_dataclass_fields():
+    names = executor_module._declared_names(_ModelWithDataclass)
+
+    assert {"items", "item_code"} <= names
+
+
+@pytest.mark.asyncio
+async def test_output_validator_tool_error_passes_through():
+    """A tool error raised by an output validator keeps its kind and the author's
+    guidance, the same as when it is raised from the tool body."""
+    output = await _run_tool(output_validator_retry_tool)
+
+    assert output.error is not None
+    assert output.error.kind == ErrorKind.TOOL_RUNTIME_RETRY
+    assert output.error.can_retry is True
+    assert "Record not found" in output.error.message
+    assert "lookup missed" in (output.error.developer_message or "")
+    assert output.error.additional_prompt_content == "Ask the user for the record number"
+    assert output.error.retry_after_ms == 500
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("func", "exception_type"),
+    [
+        (output_serializer_key_error_tool, "PydanticSerializationError"),
+        (output_computed_field_error_tool, "ValueError"),
+        (output_plain_serializer_error_tool, "PydanticSerializationError"),
+    ],
+)
+async def test_output_serializer_exception_does_not_leak_output_values(func, exception_type):
+    """Output that passes validation can still fail while it is serialized, and
+    the serializer's error text (a KeyError's key, int()'s literal) is the value.
+    It is reported by its type only, as a validator's is."""
+    output = await _run_tool(func)
+
+    assert output.error is not None
+    assert output.error.kind == ErrorKind.TOOL_RUNTIME_BAD_OUTPUT_VALUE
+    _assert_absent(output, SECRET_SSN)
+    assert f"Output serializer raised {exception_type}" in output.error.developer_message
+    assert output.error.stacktrace is None
+
+
+@pytest.mark.asyncio
+async def test_output_serializer_tool_error_passes_through():
+    """A tool error raised while serializing output keeps its kind and guidance."""
+    output = await _run_tool(output_serializer_retry_tool)
+
+    assert output.error is not None
+    assert output.error.kind == ErrorKind.TOOL_RUNTIME_RETRY
+    assert "Record not ready" in output.error.message
+    assert output.error.additional_prompt_content == "Try again in a moment"
