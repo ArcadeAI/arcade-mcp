@@ -368,7 +368,10 @@ class EvalCase:
 
                 # Evaluate arguments using critics
                 for critic in self.critics:
-                    expected_value = expected.args.get(critic.critic_field)
+                    # Critics are shared across calls, but each call has its own expected fields.
+                    if critic.critic_field not in expected.args:
+                        continue
+                    expected_value = expected.args[critic.critic_field]
                     actual_value = actual_args.get(critic.critic_field)
 
                     weight = critic.resolved_weight
