@@ -42,6 +42,22 @@ class DeploymentsRunner(BaseModel):
     version: str
     # The wheel platform tag without its architecture, such as musllinux_1_2.
     platform: str = ""
+    # The CPU architecture, as Go and Debian name it (amd64, arm64). Absent from an older
+    # Engine.
+    architecture: str = ""
+    # The newest vendor/wheels/manifest.json version the runner installs from; 0 when it
+    # ignores bundled dependencies.
+    bundled_dependencies: int = 0
+
+    @field_validator("architecture", mode="before")
+    @classmethod
+    def _architecture(cls, value: Any) -> str:
+        return value if isinstance(value, str) else ""
+
+    @field_validator("bundled_dependencies", mode="before")
+    @classmethod
+    def _bundled_dependencies(cls, value: Any) -> int:
+        return value if isinstance(value, int) and not isinstance(value, bool) else 0
 
 
 class DeploymentsDiscovery(BaseModel):
