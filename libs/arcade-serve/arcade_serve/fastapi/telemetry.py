@@ -15,17 +15,14 @@ warnings.filterwarnings(
 
 from fastapi import FastAPI
 from opentelemetry import trace
-from opentelemetry._logs import set_logger_provider
-from opentelemetry.exporter.otlp.proto.http._log_exporter import OTLPLogExporter
 from opentelemetry.exporter.otlp.proto.http.metric_exporter import OTLPMetricExporter
 from opentelemetry.exporter.otlp.proto.http.trace_exporter import OTLPSpanExporter
 from opentelemetry.instrumentation.aiohttp_client import AioHttpClientInstrumentor
 from opentelemetry.instrumentation.fastapi import FastAPIInstrumentor
 from opentelemetry.instrumentation.httpx import HTTPXClientInstrumentor
+from opentelemetry.instrumentation.logging.handler import LoggingHandler
 from opentelemetry.instrumentation.requests import RequestsInstrumentor
 from opentelemetry.metrics import Meter, get_meter_provider, set_meter_provider
-from opentelemetry.sdk._logs import LoggerProvider, LoggingHandler
-from opentelemetry.sdk._logs.export import BatchLogRecordProcessor
 from opentelemetry.sdk.metrics import MeterProvider
 from opentelemetry.sdk.metrics.export import PeriodicExportingMetricReader
 from opentelemetry.sdk.resources import Resource
@@ -34,10 +31,34 @@ from opentelemetry.sdk.trace.export import BatchSpanProcessor
 from opentelemetry.semconv._incubating.attributes import deployment_attributes
 from opentelemetry.semconv.attributes import service_attributes
 
+# opentelemetry 1.46 made the logs modules public and deprecated the underscore paths,
+# which 1.45 still needs.
+try:
+    from opentelemetry.exporter.otlp.proto.http.log_exporter import OTLPLogExporter
+    from opentelemetry.logs import set_logger_provider
+    from opentelemetry.sdk import logs as sdk_logs
+    from opentelemetry.sdk.logs import LoggerProvider
+    from opentelemetry.sdk.logs.export import BatchLogRecordProcessor
+except ImportError:  # pragma: no cover - only opentelemetry < 1.46 takes this path
+    from opentelemetry._logs import set_logger_provider
+    from opentelemetry.exporter.otlp.proto.http._log_exporter import OTLPLogExporter
+    from opentelemetry.sdk import _logs as sdk_logs  # type: ignore[no-redef]
+    from opentelemetry.sdk._logs import LoggerProvider
+    from opentelemetry.sdk._logs.export import BatchLogRecordProcessor
+
 from arcade_serve.fastapi import _arcade_telemetry
 
 EXCLUDED_URLS = "/worker/health"
 EXCLUDED_SPANS: list[Literal["send", "receive"]] = ["send", "receive"]
+
+# opentelemetry-instrument attaches the SDK's own handler (opentelemetry-sdk < 1.46) when
+# OTEL_PYTHON_LOGGING_AUTO_INSTRUMENTATION_ENABLED=true, or the instrumentation-logging
+# handler otherwise. Either one already exports every root-logger record.
+_OTEL_LOG_HANDLER_TYPES: tuple[type[logging.Handler], ...] = tuple(
+    handler_type
+    for handler_type in (LoggingHandler, getattr(sdk_logs, "LoggingHandler", None))
+    if handler_type is not None
+)
 
 
 class ShutdownError(Exception):
@@ -64,6 +85,7 @@ class OTELHandler:
         self._otlp_metric_exporter: Optional[OTLPMetricExporter] = None
         self._logger_provider: Optional[LoggerProvider] = None
         self._log_processor: Optional[BatchLogRecordProcessor] = None
+        self._log_handler: Optional[LoggingHandler] = None
         self._arcade_telemetry_handle: Optional[Any] = None
         self.environment = os.environ.get("ARCADE_ENVIRONMENT", "local")
 
@@ -167,8 +189,15 @@ class OTELHandler:
         self._log_processor = BatchLogRecordProcessor(otlp_log_exporter)
         self._logger_provider.add_log_record_processor(self._log_processor)
 
-        handler = LoggingHandler(level=log_level, logger_provider=self._logger_provider)
-        logging.getLogger().addHandler(handler)
+        # A handler already on the root logger is kept so records are not exported twice.
+        root_logger = logging.getLogger()
+        if not any(isinstance(h, _OTEL_LOG_HANDLER_TYPES) for h in root_logger.handlers):
+            self._log_handler = LoggingHandler(
+                level=log_level,
+                logger_provider=self._logger_provider,
+                log_code_attributes=True,
+            )
+            root_logger.addHandler(self._log_handler)
 
         # Create a filter for urllib3 connection logs related to OpenTelemetry
         class OTELConnectionFilter(logging.Filter):
@@ -197,6 +226,9 @@ class OTELHandler:
     def _shutdown_logging(self) -> None:
         if self._logger_provider is None:
             raise ShutdownError("Log provider not initialized. Failed to shutdown")
+        if self._log_handler is not None:
+            logging.getLogger().removeHandler(self._log_handler)
+            self._log_handler = None
         self._logger_provider.shutdown()
 
     def shutdown(self) -> None:
