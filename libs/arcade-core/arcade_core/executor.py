@@ -27,6 +27,30 @@ from arcade_core.tool_result import ToolResult
 _CONTENT_BLOCKS = TypeAdapter(list[MCPContent])
 
 
+def _unknown_parameter_hint(input_model: type[BaseModel], error: ValidationError) -> str:
+    """Name the parameters a tool declares when the caller passed one it does not.
+
+    Pydantic's "Extra inputs are not permitted" names only the rejected key, so an
+    agent that guessed a parameter name has nothing to correct it with. The names
+    come from the tool's input model, never from the caller's values. A gateway
+    may add arguments of its own to the caller's view of the tool and strip them
+    before the call arrives here, so the hint tells the caller to keep its other
+    arguments rather than presenting this list as everything it may send.
+    """
+    if not any(err["type"] == "extra_forbidden" and len(err["loc"]) == 1 for err in error.errors()):
+        return ""
+    declared = list(input_model.model_fields)
+    if not declared:
+        return (
+            "This tool declares no parameters. "
+            "Remove each unknown parameter and keep your other arguments."
+        )
+    return (
+        f"Parameters this tool declares: {', '.join(declared)}. "
+        "Rename or remove each unknown parameter and keep your other arguments."
+    )
+
+
 class ToolExecutor:
     @staticmethod
     async def run(
@@ -180,8 +204,12 @@ class ToolExecutor:
                 f"{'.'.join(str(loc) for loc in err['loc']) or '<root>'}[{err['type']}]"
                 for err in e.errors()
             )
+            message = f"Invalid input: {summary}"
+            hint = _unknown_parameter_hint(input_model, e)
+            if hint:
+                message = f"{message}. {hint}"
             raise ToolInputError(
-                message=f"Invalid input: {summary}",
+                message=message,
                 developer_message=f"Pydantic validation failed: {developer_summary}",
             ) from None
 
