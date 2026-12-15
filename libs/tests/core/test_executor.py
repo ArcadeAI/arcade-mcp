@@ -813,6 +813,22 @@ async def test_unknown_parameters_name_the_declared_parameters():
         "Rename or remove each unknown parameter and keep your other arguments."
     )
     _assert_absent(output, "opaque-token-value", "other-value")
+    assert (output.error.developer_message or "").endswith(
+        "Pydantic validation failed: after_cursor[extra_forbidden]; page_token[extra_forbidden]"
+    )
+
+
+@pytest.mark.asyncio
+async def test_unknown_parameter_in_place_of_a_required_one_names_the_declared_parameters():
+    output = await _run_tool(paged_tool, q="opaque-search-value")
+
+    assert output.error is not None
+    assert output.error.message.endswith(
+        "Invalid input: query: Field required; q: Extra inputs are not permitted. "
+        "Parameters this tool declares: query, end_cursor, limit, search_filter. "
+        "Rename or remove each unknown parameter and keep your other arguments."
+    )
+    _assert_absent(output, "opaque-search-value")
 
 
 @pytest.mark.asyncio

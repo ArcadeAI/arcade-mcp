@@ -207,7 +207,7 @@ class ToolExecutor:
             message = f"Invalid input: {summary}"
             hint = _unknown_parameter_hint(input_model, e)
             if hint:
-                message = f"{message.rstrip('.')}. {hint}"
+                message = f"{message}. {hint}"
             raise ToolInputError(
                 message=message,
                 developer_message=f"Pydantic validation failed: {developer_summary}",
