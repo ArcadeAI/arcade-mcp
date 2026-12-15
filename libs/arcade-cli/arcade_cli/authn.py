@@ -63,11 +63,7 @@ def _render_template(template_name: str, **context: Any) -> bytes:
     return template.render(**context).encode("utf-8")
 
 
-# Error codes an authorization server may send back on the login redirect
-# (RFC 6749 section 4.1.2.1 plus OpenID Connect Core section 3.1.2.6). Anyone can
-# open a crafted 127.0.0.1 callback link while `arcade login` waits, so the
-# failure page shows only a code from this fixed set and never the free-text
-# error_description or the echoed state.
+# Callback URLs can be crafted, so the failure page only shows standard OAuth error codes.
 _DISPLAYABLE_OAUTH_ERROR_CODES = frozenset({
     "access_denied",
     "invalid_request",

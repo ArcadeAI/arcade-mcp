@@ -1,24 +1,14 @@
 <!DOCTYPE html>
-{# Pages the local `arcade login` callback server renders. Markup and styles
-   follow the product's auth pages so the CLI looks the same as the rest of
-   Arcade; when those change, keep these in step. #}
 <html lang="en">
   <head>
     <meta charset="UTF-8" />
     <meta name="viewport" content="width=device-width, initial-scale=1.0" />
     <title>{% block title %}{% endblock %}</title>
 
-    {# Same lime "A" favicons the Arcade dashboard serves. #}
     <link rel="icon" type="image/svg+xml" href="https://app.arcade.dev/assets/favicon.svg" />
     <link rel="icon" type="image/png" sizes="32x32" href="https://app.arcade.dev/assets/favicon.png" />
     <link rel="apple-touch-icon" href="https://app.arcade.dev/assets/webclip.png" />
-    {# Same stylesheet, version and integrity hash as the product pages, so the
-       fonts and color tokens match. Subresource Integrity: version and hash MUST
-       be bumped together. To upgrade: change the version in the URL, then
-       recompute the hash with
-         curl -sSL <new url> | openssl dgst -sha384 -binary | openssl base64 -A
-       and update the integrity attribute. If the stylesheet can't load (offline),
-       the fallbacks below keep the page readable. #}
+    {# Bump the version and the sha384 integrity hash together. #}
     <link
       rel="stylesheet"
       href="https://cdn.jsdelivr.net/npm/@arcadeai/design-system@3.41.1/dist/assets/index.min.css"
@@ -36,7 +26,6 @@
         box-sizing: border-box;
       }
 
-      /* Scrollbar styling for overflow elements */
       .monospace, pre, code {
         scrollbar-color: transparent transparent;
       }
@@ -285,7 +274,6 @@
               button.textContent = 'Copied';
               setTimeout(() => { button.textContent = 'Copy'; }, 2000);
             },
-            // Clipboard API is unavailable on insecure origins; leave the text selected for a manual copy.
             () => selection.selectAllChildren(text)
           );
       }

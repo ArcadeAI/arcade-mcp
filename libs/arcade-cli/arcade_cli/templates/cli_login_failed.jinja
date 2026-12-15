@@ -1,10 +1,5 @@
 {% extends "base.jinja" %}
 
-{# Matches the product's authorization error page, with the TypeScript CLI's
-   "Authorization failed" heading and "Powered by" footer. Like that page, it never
-   renders free text from the callback URL: `error` is a code that authn.py has
-   already checked against the standard OAuth error codes. #}
-
 {% block title %}Arcade.dev - Authorization failed{% endblock %}
 
 {% block content %}
