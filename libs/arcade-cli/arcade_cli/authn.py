@@ -63,6 +63,39 @@ def _render_template(template_name: str, **context: Any) -> bytes:
     return template.render(**context).encode("utf-8")
 
 
+# Error codes an authorization server may send back on the login redirect
+# (RFC 6749 section 4.1.2.1 plus OpenID Connect Core section 3.1.2.6). Anyone can
+# open a crafted 127.0.0.1 callback link while `arcade login` waits, so the
+# failure page shows only a code from this fixed set and never the free-text
+# error_description or the echoed state.
+_DISPLAYABLE_OAUTH_ERROR_CODES = frozenset({
+    "access_denied",
+    "invalid_request",
+    "invalid_scope",
+    "server_error",
+    "temporarily_unavailable",
+    "unauthorized_client",
+    "unsupported_response_type",
+    "account_selection_required",
+    "consent_required",
+    "interaction_required",
+    "invalid_request_object",
+    "invalid_request_uri",
+    "login_required",
+    "registration_not_supported",
+    "request_not_supported",
+    "request_uri_not_supported",
+})
+_UNRECOGNIZED_OAUTH_ERROR = "unrecognized_error"
+
+
+def _displayable_oauth_error(error: str | None) -> str | None:
+    """Return a callback's error code for the failure page, or a generic one if non-standard."""
+    if not error:
+        return None
+    return error if error in _DISPLAYABLE_OAUTH_ERROR_CODES else _UNRECOGNIZED_OAUTH_ERROR
+
+
 # OAuth constants
 DEFAULT_SCOPES = "openid offline_access"
 LOCAL_CALLBACK_HOST = "127.0.0.1"
@@ -386,10 +419,6 @@ class OAuthCallbackHandler(BaseHTTPRequestHandler):
         self.state = state
         self.result_holder = result_holder
         self.result_event = result_event
-        # Store error details for template rendering
-        self._error: str | None = None
-        self._error_description: str | None = None
-        self._returned_state: str | None = None
         super().__init__(*args, **kwargs)
 
     def log_message(self, format: str, *args: Any) -> None:  # noqa: A002
@@ -401,21 +430,21 @@ class OAuthCallbackHandler(BaseHTTPRequestHandler):
         query_string = self.path.split("?", 1)[-1] if "?" in self.path else ""
         params = parse_qs(query_string)
 
-        self._returned_state = params.get("state", [None])[0]
+        returned_state = params.get("state", [None])[0]
         code = params.get("code", [None])[0]
-        self._error = params.get("error", [None])[0]
-        self._error_description = params.get("error_description", [None])[0]
+        error = params.get("error", [None])[0]
+        error_description = params.get("error_description", [None])[0]
 
-        if self._returned_state != self.state:
+        if returned_state != self.state:
             self.result_holder["error"] = "Invalid state parameter. Possible CSRF attack."
             self._send_error_response(
                 message="Invalid state parameter. This may be a security issue."
             )
             return
 
-        if self._error:
-            self.result_holder["error"] = self._error_description or self._error
-            self._send_error_response()
+        if error:
+            self.result_holder["error"] = error_description or error
+            self._send_error_response(error=_displayable_oauth_error(error))
             return
 
         if not code:
@@ -434,7 +463,7 @@ class OAuthCallbackHandler(BaseHTTPRequestHandler):
         self.result_event.set()
         threading.Thread(target=self.server.shutdown).start()
 
-    def _send_error_response(self, message: str | None = None) -> None:
+    def _send_error_response(self, message: str | None = None, error: str | None = None) -> None:
         self.send_response(400)
         self.send_header("Content-Type", "text/html; charset=utf-8")
         self.end_headers()
@@ -442,9 +471,7 @@ class OAuthCallbackHandler(BaseHTTPRequestHandler):
             _render_template(
                 "cli_login_failed.jinja",
                 message=message,
-                error=self._error,
-                error_description=self._error_description,
-                state=self._returned_state,
+                error=error,
             )
         )
         self.result_event.set()

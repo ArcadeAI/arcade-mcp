@@ -1,8 +1,9 @@
 {% extends "base.jinja" %}
 
-{# Mirrors the Coordinator's authorization error page (ArcadeAI/monorepo
-   apps/coordinator/arcade/templates/oauth_error.jinja), with the TypeScript CLI's
-   "Authorization failed" heading and "Powered by" footer. #}
+{# Matches the product's authorization error page, with the TypeScript CLI's
+   "Authorization failed" heading and "Powered by" footer. Like that page, it never
+   renders free text from the callback URL: `error` is a code that authn.py has
+   already checked against the standard OAuth error codes. #}
 
 {% block title %}Arcade.dev - Authorization failed{% endblock %}
 
@@ -16,7 +17,7 @@
     <p class="branding-text">Powered by <a href="https://arcade.dev" class="docs-link" target="_blank" rel="noopener">Arcade.dev</a></p>
 </div>
 
-{% if error or error_description %}
+{% if error %}
 <div class="developer-section">
     <button class="developer-toggle">
         Show developer info
@@ -30,9 +31,7 @@
                 </div>
 <pre class="developer-prompt-text monospace">I hit an error while signing in with `arcade login` (the Arcade CLI, arcade.dev). Help me debug it.
 
-Error: {{ error if error else 'Unknown' }}
-Description: {{ error_description if error_description else 'Not available' }}
-State: {{ state if state else 'Not available' }}</pre>
+Error: {{ error }}</pre>
             </div>
         </div>
     </div>

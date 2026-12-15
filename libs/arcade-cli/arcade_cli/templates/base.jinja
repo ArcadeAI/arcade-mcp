@@ -1,29 +1,17 @@
 <!DOCTYPE html>
-{# Pages the local `arcade login` callback server renders. Markup and styles are
-   ported from the product's auth pages so the CLI looks the same as the rest of
-   Arcade: ArcadeAI/monorepo apps/coordinator/arcade/templates/base.jinja and the
-   TypeScript CLI's apps/cli/src/lib/login-page.html. When those change, keep
-   these in step. #}
+{# Pages the local `arcade login` callback server renders. Markup and styles
+   follow the product's auth pages so the CLI looks the same as the rest of
+   Arcade; when those change, keep these in step. #}
 <html lang="en">
   <head>
     <meta charset="UTF-8" />
     <meta name="viewport" content="width=device-width, initial-scale=1.0" />
     <title>{% block title %}{% endblock %}</title>
 
-    {# Lime "A" mark copied from the dashboard (ArcadeAI/monorepo
-       apps/dashboard/public/assets/favicon.svg and webclip.png). Embedded as data:
-       URIs so the page needs neither cdn.arcade.dev nor a favicon route on the
-       local callback server. #}
-    <link
-      rel="icon"
-      type="image/svg+xml"
-      href="data:image/svg+xml,%3Csvg%20xmlns='http://www.w3.org/2000/svg'%20viewBox='0%200%20320%20320'%3E%3Crect%20width='320'%20height='320'%20fill='%23c3ff00'%3E%3C/rect%3E%3Cpath%20d='M267.074%20293.931L266.955%200L231.402%2015.9321L45.0407%20294.83L9.86791%20299.653L0%20314.989H98.1906L109.035%20299.653L72.3429%20293.963L109.535%20234.191L171.521%20206.478C177.611%20203.757%20184.212%20202.348%20190.877%20202.348H221.339L221.306%20212.98V213.024L221.089%20293.974L191.843%20298.266L180.705%20315H296.993L308.25%20298.212M171.293%20187.977L125.145%20209.176L221.86%2060L221.881%2086.3042L221.382%20158.996L221.339%20183.685L190.063%20183.652C183.202%20183.652%20177.514%20185.116%20171.293%20187.977Z'%20fill='%230f0f0f'%20fill-rule='evenodd'%20transform='translate%2839.782%2037.150%29%20scale%280.78%29'%3E%3C/path%3E%3C/svg%3E"
-    />
-    <link
-      rel="apple-touch-icon"
-      sizes="180x180"
-      href="data:image/png;base64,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"
-    />
+    {# Same lime "A" favicons the Arcade dashboard serves. #}
+    <link rel="icon" type="image/svg+xml" href="https://app.arcade.dev/assets/favicon.svg" />
+    <link rel="icon" type="image/png" sizes="32x32" href="https://app.arcade.dev/assets/favicon.png" />
+    <link rel="apple-touch-icon" href="https://app.arcade.dev/assets/webclip.png" />
     {# Same stylesheet, version and integrity hash as the product pages, so the
        fonts and color tokens match. Subresource Integrity: version and hash MUST
        be bumped together. To upgrade: change the version in the URL, then
