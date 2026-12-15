@@ -853,6 +853,14 @@ async def test_unknown_key_inside_a_parameter_does_not_list_parameters():
 
 
 @pytest.mark.asyncio
+async def test_missing_required_parameter_does_not_list_parameters():
+    output = await _run_tool(paged_tool)
+
+    assert output.error is not None
+    assert output.error.message.endswith("Invalid input: query: Field required")
+
+
+@pytest.mark.asyncio
 async def test_wrong_type_on_a_known_parameter_does_not_list_parameters():
     output = await _run_tool(paged_tool, query="q", limit="many")
 

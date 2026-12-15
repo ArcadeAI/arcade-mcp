@@ -32,10 +32,10 @@ def _unknown_parameter_hint(input_model: type[BaseModel], error: ValidationError
 
     Pydantic's "Extra inputs are not permitted" names only the rejected key, so an
     agent that guessed a parameter name has nothing to correct it with. The names
-    come from the tool's schema, never from the caller's values. A gateway may add
-    arguments of its own to the caller's view of the tool and strip them before the
-    call arrives here, so the hint tells the caller to keep its other arguments
-    rather than presenting this list as everything it may send.
+    come from the tool's input model, never from the caller's values. A gateway
+    may add arguments of its own to the caller's view of the tool and strip them
+    before the call arrives here, so the hint tells the caller to keep its other
+    arguments rather than presenting this list as everything it may send.
     """
     if not any(err["type"] == "extra_forbidden" and len(err["loc"]) == 1 for err in error.errors()):
         return ""
