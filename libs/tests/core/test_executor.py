@@ -394,6 +394,79 @@ def multi_field_tool(
 catalog.add_tool(multi_field_tool, "MultiFieldToolkit")
 
 
+class Address(BaseModel):
+    city: str
+
+
+class Person(BaseModel):
+    name: str
+    address: Address
+
+
+class FsNodeDict(TypedDict):
+    name: str
+
+
+@tool
+def greet_person(person: Annotated[Person, "a person"]) -> Annotated[str, "greeting"]:
+    """Read a nested BaseModel by attribute access."""
+    return f"{person.name} from {person.address.city}"
+
+
+@tool
+def list_cities(people: Annotated[list[Person], "people"]) -> Annotated[str, "cities"]:
+    """Read a list of BaseModels by attribute access."""
+    return ",".join(p.address.city for p in people)
+
+
+@tool
+def optional_city(person: Annotated[Person | None, "a person"] = None) -> Annotated[str, "city"]:
+    """Read an optional BaseModel by attribute access."""
+    return person.address.city if person else "nowhere"
+
+
+@tool
+def node_names(nodes: Annotated[list[FsNodeDict], "nodes"]) -> Annotated[str, "names"]:
+    """Read TypedDicts by subscript access."""
+    return ",".join(n["name"] for n in nodes)
+
+
+for _typed_input_tool in (greet_person, list_cities, optional_city, node_names):
+    catalog.add_tool(_typed_input_tool, "TypedInputToolkit")
+
+
+_ANN = {"name": "Ann", "address": {"city": "Lima"}}
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "tool_func, inputs, expected_value",
+    [
+        (greet_person, {"person": _ANN}, "Ann from Lima"),
+        (list_cities, {"people": [_ANN, _ANN]}, "Lima,Lima"),
+        (optional_city, {"person": _ANN}, "Lima"),
+        (optional_city, {}, "nowhere"),
+        (node_names, {"nodes": [{"name": "a"}, {"name": "b"}]}, "a,b"),
+    ],
+    ids=["basemodel", "list_of_basemodel", "optional_basemodel", "optional_omitted", "typeddict"],
+)
+async def test_tool_receives_declared_input_types(tool_func, inputs, expected_value):
+    tool_definition = catalog.find_tool_by_func(tool_func)
+    full_tool = catalog.get_tool(tool_definition.get_fully_qualified_name())
+
+    output = await ToolExecutor.run(
+        func=tool_func,
+        definition=tool_definition,
+        input_model=full_tool.input_model,
+        output_model=full_tool.output_model,
+        context=ToolContext(),
+        **inputs,
+    )
+
+    assert output.error is None, output.error
+    assert output.value == expected_value
+
+
 @pytest.mark.asyncio
 async def test_multiple_bad_fields_in_input_error():
     tool_definition = catalog.find_tool_by_func(multi_field_tool)

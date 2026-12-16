@@ -1905,6 +1905,11 @@ class _StrictTypedDictBaseModel(_TypedDictBaseModel):
     model_config = ConfigDict(extra="forbid")
 
 
+def is_typeddict_model(value: Any) -> bool:
+    """Return True if value is an instance of a model generated from a TypedDict."""
+    return isinstance(value, _TypedDictBaseModel)
+
+
 def create_model_from_typeddict(
     typeddict_class: type, model_name: str, strict: bool = False
 ) -> type[BaseModel]:
