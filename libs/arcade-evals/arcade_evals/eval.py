@@ -760,7 +760,8 @@ class EvalSuite(_EvalSuiteCaptureMixin, _EvalSuiteConvenienceMixin, _EvalSuiteCo
             name: The name of the extended case.
             user_message: The new user message for this extended case.
             system_message: The new system message for this extended case.
-            expected_tool_calls: New or updated expected tool calls.
+            expected_tool_calls: New expected tool calls. None inherits the previous case's
+                calls, while an empty list expects no calls.
             rubric: A new rubric (if different from the last case).
             critics: New critics (if different from the last case).
             additional_messages: New additional messages (if different from the last case).
@@ -779,7 +780,7 @@ class EvalSuite(_EvalSuiteCaptureMixin, _EvalSuiteConvenienceMixin, _EvalSuiteCo
             new_additional_messages.extend(additional_messages)
 
         expected = last_case.expected_tool_calls
-        if expected_tool_calls:
+        if expected_tool_calls is not None:
             expected = [self._convert_to_named_expected_tool_call(tc) for tc in expected_tool_calls]
 
         # Add NoneCritics for any expected tool call fields not in the critics list
