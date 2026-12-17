@@ -660,7 +660,7 @@ class EvalSuite(_EvalSuiteCaptureMixin, _EvalSuiteConvenienceMixin, _EvalSuiteCo
 
         case = EvalCase(
             name=name,
-            system_message=system_message or self.system_message,
+            system_message=system_message if system_message is not None else self.system_message,
             user_message=user_message,
             expected_tool_calls=expected_tool_calls_with_defaults,
             rubric=rubric or self.rubric,
@@ -792,7 +792,9 @@ class EvalSuite(_EvalSuiteCaptureMixin, _EvalSuiteConvenienceMixin, _EvalSuiteCo
         # Create a new case, copying from the last one and updating fields
         new_case = EvalCase(
             name=name,
-            system_message=system_message or last_case.system_message,
+            system_message=system_message
+            if system_message is not None
+            else last_case.system_message,
             user_message=user_message,
             expected_tool_calls=expected,
             rubric=rubric or self.rubric,
