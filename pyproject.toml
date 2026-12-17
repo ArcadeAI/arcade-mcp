@@ -47,7 +47,7 @@ all = [
     "anthropic>=0.40.0",
     # Pinned to <2.0 until arcade-evals loaders are migrated to the mcp 2.0
     # streamable-http client API (renamed export + httpx-client-based headers).
-    "mcp>=1.9.0,<2.0.0",
+    "mcp>=1.10.0,<2.0.0",
     # Scientific computing (needed for evals)
     "scipy>=1.14.0",
     "numpy>=2.0.0",
@@ -61,7 +61,7 @@ evals = [
     "anthropic>=0.40.0",
     # Pinned to <2.0 until arcade-evals loaders are migrated to the mcp 2.0
     # streamable-http client API (renamed export + httpx-client-based headers).
-    "mcp>=1.9.0,<2.0.0",
+    "mcp>=1.10.0,<2.0.0",
     # Scientific computing
     "scipy>=1.14.0",
     "numpy>=2.0.0",
