@@ -10,6 +10,7 @@ from arcade_cli.formatters.base import (
     EvalResultFormatter,
     EvalResults,
     EvalStats,
+    calculate_pass_rate,
     find_best_model,
     group_comparative_by_case,
     group_comparative_by_case_first,
@@ -72,14 +73,9 @@ class JsonFormatter(EvalResultFormatter):
             group_results_by_model(results)
         )
 
-        # Calculate pass rate
-        if total_cases > 0:
-            if failed_only and original_counts and original_counts[0] > 0:
-                pass_rate = (original_counts[1] / original_counts[0]) * 100
-            else:
-                pass_rate = (total_passed / total_cases) * 100
-        else:
-            pass_rate = 0
+        pass_rate = calculate_pass_rate(
+            total_cases, total_passed, original_counts if failed_only else None
+        )
 
         output: dict[str, Any] = {
             "type": "evaluation",
@@ -165,14 +161,9 @@ class JsonFormatter(EvalResultFormatter):
                 if t not in all_tracks:
                     all_tracks.append(t)
 
-        # Calculate pass rate
-        if total_cases > 0:
-            if failed_only and original_counts and original_counts[0] > 0:
-                pass_rate = (original_counts[1] / original_counts[0]) * 100
-            else:
-                pass_rate = (total_passed / total_cases) * 100
-        else:
-            pass_rate = 0
+        pass_rate = calculate_pass_rate(
+            total_cases, total_passed, original_counts if failed_only else None
+        )
 
         output: dict[str, Any] = {
             "type": "comparative_evaluation",
@@ -296,14 +287,9 @@ class JsonFormatter(EvalResultFormatter):
                 if t not in all_tracks:
                     all_tracks.append(t)
 
-        # Calculate pass rate
-        if total_cases > 0:
-            if failed_only and original_counts and original_counts[0] > 0:
-                pass_rate = (original_counts[1] / original_counts[0]) * 100
-            else:
-                pass_rate = (total_passed / total_cases) * 100
-        else:
-            pass_rate = 0
+        pass_rate = calculate_pass_rate(
+            total_cases, total_passed, original_counts if failed_only else None
+        )
 
         output: dict[str, Any] = {
             "type": "multi_model_comparative_evaluation",
@@ -419,14 +405,9 @@ class JsonFormatter(EvalResultFormatter):
         total_warned = sum(s["warned"] for s in per_model_stats.values())
         total_cases = sum(s["total"] for s in per_model_stats.values())
 
-        # Calculate pass rate
-        if total_cases > 0:
-            if failed_only and original_counts and original_counts[0] > 0:
-                pass_rate = (original_counts[1] / original_counts[0]) * 100
-            else:
-                pass_rate = (total_passed / total_cases) * 100
-        else:
-            pass_rate = 0
+        pass_rate = calculate_pass_rate(
+            total_cases, total_passed, original_counts if failed_only else None
+        )
 
         output: dict[str, Any] = {
             "type": "multi_model_evaluation",
