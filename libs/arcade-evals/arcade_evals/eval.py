@@ -36,6 +36,7 @@ from arcade_evals._evalsuite._types import (
     ExpectedMCPToolCall,
     ExpectedToolCall,
     NamedExpectedToolCall,
+    _create_eval_semaphore,
     _resolve_seed_spec,
 )
 from arcade_evals.critic import NoneCritic
@@ -1009,7 +1010,7 @@ class EvalSuite(_EvalSuiteCaptureMixin, _EvalSuiteConvenienceMixin, _EvalSuiteCo
             "cases": [],
         }
 
-        semaphore = asyncio.Semaphore(self.max_concurrent)
+        semaphore = _create_eval_semaphore(self.max_concurrent)
 
         async def sem_task(case: EvalCase) -> dict[str, Any]:
             async with semaphore:

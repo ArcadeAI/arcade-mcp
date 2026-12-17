@@ -6,6 +6,7 @@ eval.py and the _evalsuite submodules, avoiding circular imports.
 
 from __future__ import annotations
 
+import asyncio
 from collections.abc import Sequence
 from dataclasses import dataclass, field
 from typing import TYPE_CHECKING, Any, Callable
@@ -17,6 +18,13 @@ PASS_RULE_LAST = "last"  # noqa: S105
 PASS_RULE_MEAN = "mean"  # noqa: S105
 PASS_RULE_MAJORITY = "majority"  # noqa: S105
 _VALID_PASS_RULES: frozenset[str] = frozenset({PASS_RULE_LAST, PASS_RULE_MEAN, PASS_RULE_MAJORITY})
+
+
+def _create_eval_semaphore(max_concurrent: int) -> asyncio.Semaphore:
+    """Create a semaphore with at least one permit so work can start."""
+    if max_concurrent < 1:
+        raise ValueError("max_concurrent must be >= 1")
+    return asyncio.Semaphore(max_concurrent)
 
 
 def _resolve_seed_spec(seed: str | int | None) -> tuple[str, int | None]:

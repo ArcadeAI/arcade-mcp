@@ -639,6 +639,7 @@ def evals(
         1,
         "--max-concurrent",
         "-c",
+        min=1,
         help="Maximum number of concurrent evaluations (default: 1)",
     ),
     num_runs: int = typer.Option(
