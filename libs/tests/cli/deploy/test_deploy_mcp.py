@@ -500,9 +500,7 @@ class TestApiKey:
             server_args="--key-header X-API-Key --key the-fixed-key",
         )
 
-        with pytest.raises(
-            DeployRefusedError, match=r"refused the API key from the secret SERVER_KEY"
-        ):
+        with pytest.raises(DeployRefusedError, match=r"refused the API key from the secret SERVER_KEY"):
             deploy(project)
         assert not engine.uploaded
 
@@ -660,10 +658,7 @@ class TestRefusedBeforeUpload:
         ("packages", "match"),
         [
             ('["UnixODBC"]', r"apt_packages: 'UnixODBC' .*lowercase"),
-            (
-                '["https://deb.debian.org/x.deb"]',
-                r"apt_packages: 'https://deb\.debian\.org/x\.deb'",
-            ),
+            ('["https://deb.debian.org/x.deb"]', r"apt_packages: 'https://deb\.debian\.org/x\.deb'"),
             ('["unixodbc=2.3.12-2"]', r"apt_packages: 'unixodbc=2\.3\.12-2' has a version"),
             ('["unixodbc", "unixodbc"]', r"apt_packages: 'unixodbc' is listed twice"),
             (
