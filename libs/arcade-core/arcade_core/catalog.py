@@ -1813,24 +1813,24 @@ def determine_output_model(func: Callable) -> type[BaseModel]:
         if origin is typing.Union:
             # For union types, create a model with the first non-None argument
             # TODO handle multiple non-None arguments. Raise error?
+            # Keep None allowed when the union has it: the tool definition
+            # advertises the "null" output mode for Optional[T], so a tool
+            # returning None must not fail output validation.
+            allows_none = type(None) in get_args(return_annotation)
             for arg in get_args(return_annotation):
                 if arg is not type(None):
+                    result_type: Any = arg
                     # Check if the arg is a TypedDict
                     if is_typeddict(arg):
-                        typeddict_model = create_model_from_typeddict(
+                        result_type = create_model_from_typeddict(
                             arg, f"{output_model_name}TypedDict"
                         )
-                        return create_model(
-                            output_model_name,
-                            result=(
-                                typeddict_model,
-                                Field(description="No description provided."),
-                            ),
-                        )
+                    if allows_none:
+                        result_type = Optional[result_type]
                     return create_model(
                         output_model_name,
                         result=(
-                            arg,
+                            result_type,
                             Field(description="No description provided."),
                         ),
                     )
