@@ -10,7 +10,7 @@ import tarfile
 import time
 import warnings
 from collections import deque
-from collections.abc import Mapping, Sequence
+from collections.abc import Callable, Mapping
 from pathlib import Path
 from secrets import token_urlsafe
 from typing import Any, cast
@@ -878,19 +878,25 @@ def _project_worker_secrets(entrypoint: str, process: subprocess.Popen, port: in
     """
     The secrets the project's own code may have put in place of the one it was started with.
 
-    A token signed with one of these works on every server that shares it, so there are none
-    to try unless ``process`` is what listens on ``port``.
+    A token signed with one of these works on every server that shares it, so this raises
+    ``ValueError`` unless ``process`` is what listens on ``port``.
     """
     if not {("127.0.0.1", port), ("0.0.0.0", port)} & set(owned_listeners(process.pid)):  # noqa: S104
-        return []
+        raise ValueError(
+            f"another program on this computer is using port {port}, which was picked at random "
+            "for this check. Run the deploy again."
+        )
     env_path = find_env_file(start_dir=Path(entrypoint).resolve().parent)
-    from_file = dotenv_values(env_path) if env_path else {}
+    try:
+        from_file = dotenv_values(env_path) if env_path else {}
+    except (OSError, UnicodeDecodeError):
+        from_file = {}
     candidates = (values.get("ARCADE_WORKER_SECRET") for values in (os.environ, from_file))
     return list(dict.fromkeys(secret for secret in candidates if secret))
 
 
 def _fetch_worker_tools(
-    base_url: str, worker_secret: str, project_secrets: Sequence[str] = ()
+    base_url: str, worker_secret: str, project_secrets: Callable[[], list[str]] = list
 ) -> list[dict]:
     """
     List a server's tools through the worker API.
@@ -914,17 +920,24 @@ def _fetch_worker_tools(
         tools: list[dict] = response.json()
         return tools
 
-    for secret in (worker_secret, *project_secrets):
-        if response.status_code in (401, 403):
-            response = httpx.get(tools_url, headers=_worker_auth_headers(secret), timeout=10.0)
+    if response.status_code in (401, 403):
+        headers = _worker_auth_headers(worker_secret)
+        response = httpx.get(tools_url, headers=headers, timeout=10.0)
+
+    if response.status_code in (401, 403):
+        for secret in project_secrets():
+            headers = _worker_auth_headers(secret)
+            response = httpx.get(tools_url, headers=headers, timeout=10.0)
+            if response.status_code not in (401, 403):
+                break
 
     if response.status_code in (401, 403):
         raise ValueError(
             "the server refused the secret it was started with. Its own code probably replaces "
             "ARCADE_WORKER_SECRET, for example with load_dotenv(override=True). Use "
             "load_dotenv(override=False), or remove ARCADE_WORKER_SECRET from the file it loads. "
-            "To deploy without this check, pass --skip-validate and upload the server's secrets "
-            "with `arcade secret set`."
+            "To deploy without this check, pass --skip-validate, and upload the server's secrets "
+            "with --secrets all or `arcade secret set`."
         )
     response.raise_for_status()
     signed_tools: list[dict] = response.json()
@@ -938,7 +951,7 @@ def get_required_secrets(
     debug: bool = False,
     *,
     worker_secret: str,
-    project_secrets: Sequence[str] = (),
+    project_secrets: Callable[[], list[str]] = list,
 ) -> set[str]:
     """
     Extract required secrets from the /worker/tools endpoint.
@@ -949,7 +962,8 @@ def get_required_secrets(
         server_version: Version of the server (for display purposes)
         debug: Whether to show debug information
         worker_secret: The secret the server was started with
-        project_secrets: Secrets the server's own code may have replaced it with
+        project_secrets: Returns the secrets the server's own code may have replaced it with;
+            called only when the server refuses ``worker_secret``
 
     Returns:
         Set of required secret keys
@@ -1029,7 +1043,7 @@ def verify_server_and_get_metadata(
             server_version,
             debug,
             worker_secret=worker_secret,
-            project_secrets=_project_worker_secrets(entrypoint, process, port),
+            project_secrets=lambda: _project_worker_secrets(entrypoint, process, port),
         )
         console.print(f"✓ Found {len(required_secrets)} required secret(s)", style="green")
 

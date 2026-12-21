@@ -4,6 +4,7 @@ import socket
 import subprocess
 import tarfile
 import threading
+import time
 import warnings
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
@@ -404,6 +405,32 @@ def test_a_server_that_reloads_the_projects_worker_secret_validates(
     assert verify_server_and_get_metadata(entrypoint) == ("overrides", "1.0.0", {"MY_SECRET_KEY"})
 
 
+def test_a_server_that_sets_the_shells_worker_secret_and_every_interface_validates(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setenv("ARCADE_WORKER_SECRET", "the-worker-secret-the-shell-exports")
+    entrypoint = Path(_server_that_loads_dotenv_over_the_environment(tmp_path, ""))
+    (tmp_path / ".env").rename(tmp_path / ".env.local")
+    (tmp_path / ".env.local").write_text(
+        "ARCADE_WORKER_SECRET=the-worker-secret-the-shell-exports\nARCADE_SERVER_HOST=0.0.0.0\n",
+        encoding="utf-8",
+    )
+    source = entrypoint.read_text(encoding="utf-8")
+    entrypoint.write_text(source.replace('".env"', '".env.local"'), encoding="utf-8")
+
+    assert verify_server_and_get_metadata(str(entrypoint))[0] == "overrides"
+
+
+def test_an_unreadable_dotenv_the_server_never_loads_does_not_stop_the_deploy(
+    valid_server_dir: Path, tmp_path: Path
+) -> None:
+    entrypoint = tmp_path / "server.py"
+    entrypoint.write_bytes((valid_server_dir / "server.py").read_bytes())
+    (tmp_path / ".env").write_bytes(b"NAME=caf\xe9\n")
+
+    assert verify_server_and_get_metadata(str(entrypoint))[0] == "simpleserver"
+
+
 def test_a_server_that_swaps_in_an_unknown_worker_secret_is_explained(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
@@ -450,7 +477,7 @@ def test_another_program_on_the_port_never_gets_a_token_for_the_projects_secret(
     with ThreadingHTTPServer(("127.0.0.1", 0), Impostor) as impostor:
         threading.Thread(target=impostor.serve_forever, daemon=True).start()
         monkeypatch.setattr("arcade_cli.deploy.random.randint", lambda *_: impostor.server_port)
-        with pytest.raises(ValueError, match="refused the secret"):
+        with pytest.raises(ValueError, match=r"another program .* Run the deploy again"):
             verify_server_and_get_metadata(str(entrypoint))
         impostor.shutdown()
 
@@ -476,6 +503,28 @@ def test_a_server_in_reload_mode_is_stopped_with_the_process_it_started(tmp_path
 
     assert started
     assert not [process for process in started if process.is_running()]
+
+
+def test_a_server_that_never_gets_healthy_is_stopped_with_the_process_it_started(
+    tmp_path: Path, reserved_unreachable_local_url: str
+) -> None:
+    entrypoint = tmp_path / "server.py"
+    entrypoint.write_text(
+        "import subprocess, sys, time\n\n"
+        'subprocess.Popen([sys.executable, "-c", "import time; time.sleep(60)"])\n'
+        "time.sleep(60)\n",
+        encoding="utf-8",
+    )
+    process, _ = start_server_process(str(entrypoint), worker_secret=WORKER_SECRET)
+    deadline = time.monotonic() + 10
+    while not (started := psutil.Process(process.pid).children()) and time.monotonic() < deadline:
+        time.sleep(0.05)
+
+    with pytest.raises(ValueError, match="failed to become healthy"):
+        wait_for_health(reserved_unreachable_local_url, process, timeout=1)
+
+    assert started
+    assert not [child for child in started if child.is_running()]
 
 
 def test_signing_with_a_short_secret_prints_no_warning() -> None:
