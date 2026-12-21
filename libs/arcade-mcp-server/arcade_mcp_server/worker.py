@@ -81,8 +81,8 @@ class CustomUvicornServer(uvicorn.Server):
             os._exit(1)
 
 
-class _WorkerHostCheckMiddleware:
-    """Apply the session manager's Host check to /worker/* (used when worker auth is off)."""
+class _WorkerRequestCheckMiddleware:
+    """Apply the session manager's Host and Origin checks to /worker/* when worker auth is off."""
 
     def __init__(self, app: ASGIApp, get_session_manager: Callable[[], HTTPSessionManager | None]):
         self._app = app
@@ -100,6 +100,8 @@ class _WorkerHostCheckMiddleware:
                 await refusal(scope, receive, send)
                 return
             if await session_manager.reject_disallowed_host(scope, receive, send):
+                return
+            if await session_manager.reject_disallowed_origin(scope, receive, send):
                 return
         await self._app(scope, receive, send)
 
@@ -302,10 +304,10 @@ def create_arcade_mcp(
         logger.info("Worker routes enabled at /worker/* (ARCADE_WORKER_SECRET is set)")
 
         if mcp_settings.arcade.auth_disabled:
-            # Without JWT auth nothing else stops a request that reached a loopback-bound
-            # server under a foreign hostname, so /worker/* gets the same Host check as /mcp.
+            # Without JWT auth nothing else stops a request a website made from the user's
+            # browser, so /worker/* gets the same Host and Origin checks as /mcp.
             app.add_middleware(
-                _WorkerHostCheckMiddleware,
+                _WorkerRequestCheckMiddleware,
                 get_session_manager=lambda: getattr(app.state, "session_manager", None),
             )
 

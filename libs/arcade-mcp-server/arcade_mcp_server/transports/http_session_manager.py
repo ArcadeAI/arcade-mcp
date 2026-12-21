@@ -521,6 +521,15 @@ class HTTPSessionManager:
         await host_error(scope, receive, send)
         return True
 
+    async def reject_disallowed_origin(self, scope: Scope, receive: Receive, send: Send) -> bool:
+        """Send a 403 and return True if this request's Origin is not allowed."""
+        allowed_origins = getattr(self.server, "allowed_origins", None)
+        origin_error = _validate_origin(Request(scope, receive), allowed_origins)
+        if origin_error is None:
+            return False
+        await origin_error(scope, receive, send)
+        return True
+
     def _log_request_validation_settings(self) -> None:
         """Log, once at startup, how Origin and Host headers will be checked."""
         allowed_origins = getattr(self.server, "allowed_origins", None)
@@ -590,11 +599,9 @@ class HTTPSessionManager:
             return
 
         # --- Origin validation (ALL methods) ---
-        allowed_origins = getattr(self.server, "allowed_origins", None)
-        origin_error = _validate_origin(request, allowed_origins)
-        if origin_error is not None:
-            await origin_error(scope, receive, send)
+        if await self.reject_disallowed_origin(scope, receive, send):
             return
+        allowed_origins = getattr(self.server, "allowed_origins", None)
 
         # A browser only lets the page read a cross-origin response that names
         # its origin, so an allowed Origin is echoed on every response, not
