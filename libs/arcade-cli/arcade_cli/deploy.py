@@ -876,6 +876,44 @@ def _worker_auth_headers(worker_secret: str) -> dict[str, str]:
     return {"Authorization": f"Bearer {token}"}
 
 
+def _fetch_worker_tools(base_url: str, worker_secret: str) -> list[dict]:
+    """
+    List a server's tools through the worker API.
+
+    The server's own code runs after the environment it was started with, so it can replace
+    the values set there, for example by calling ``load_dotenv(override=True)``. It may then
+    accept unsigned requests, or only ones signed with the project's own secret.
+    """
+    tools_url = f"{base_url}/worker/tools"
+
+    response = httpx.get(tools_url, timeout=10.0)
+    if response.status_code == 200:
+        console.print(
+            "[!] The server's own code turned worker auth off. While it was being validated, "
+            "any program on this computer could run its tools. Remove ARCADE_AUTH_DISABLED "
+            "from the values the server loads itself, or don't let them replace the "
+            "environment: load_dotenv(override=False).",
+            style="yellow",
+            markup=False,
+        )
+        tools: list[dict] = response.json()
+        return tools
+
+    for secret in (worker_secret, os.environ.get("ARCADE_WORKER_SECRET")):
+        if secret and response.status_code in (401, 403):
+            response = httpx.get(tools_url, headers=_worker_auth_headers(secret), timeout=10.0)
+
+    if response.status_code in (401, 403):
+        raise ValueError(
+            "the server refused the secret it was started with. Its own code probably replaces "
+            "ARCADE_WORKER_SECRET, for example with load_dotenv(override=True). Use "
+            "load_dotenv(override=False), or remove ARCADE_WORKER_SECRET from the file it loads."
+        )
+    response.raise_for_status()
+    signed_tools: list[dict] = response.json()
+    return signed_tools
+
+
 def get_required_secrets(
     base_url: str,
     server_name: str,
@@ -900,14 +938,8 @@ def get_required_secrets(
     Raises:
         ValueError: If secrets extraction fails
     """
-    tools_url = f"{base_url}/worker/tools"
-
     try:
-        tools_response = httpx.get(
-            tools_url, headers=_worker_auth_headers(worker_secret), timeout=10.0
-        )
-        tools_response.raise_for_status()
-        tools_data = tools_response.json()
+        tools_data = _fetch_worker_tools(base_url, worker_secret)
 
         required_secrets = set()
         for tool in tools_data:

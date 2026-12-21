@@ -419,6 +419,25 @@ class TestApiKey:
 
         assert engine.created
 
+    def test_the_shell_cannot_turn_worker_auth_off_while_the_server_is_validated(
+        self, tmp_path: Path, engine: FakeEngine, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        monkeypatch.setenv("ARCADE_AUTH_DISABLED", "true")
+        monkeypatch.setenv("ARCADE_WORKER_SECRETS", '["a-secret-the-shell-lists-for-development"]')
+        project = stand_in(tmp_path, script="record_environment.py")
+        (project / "record_environment.py").write_text(
+            "import json, os, pathlib, runpy\n"
+            "pathlib.Path('seen.json').write_text(json.dumps(dict(os.environ)))\n"
+            "runpy.run_path('fake_mcp.py', run_name='__main__')\n"
+        )
+
+        deploy(project)
+
+        seen = json.loads((project / "seen.json").read_text())
+        assert seen["ARCADE_AUTH_DISABLED"] == "false"
+        assert seen["ARCADE_WORKER_SECRETS"] == ""
+        assert len(seen["ARCADE_WORKER_SECRET"]) >= 32
+
     def test_an_undeclared_key_is_generated_and_put_in_the_servers_environment(
         self, tmp_path: Path, engine: FakeEngine, capsys: pytest.CaptureFixture[str]
     ) -> None:
@@ -481,7 +500,9 @@ class TestApiKey:
             server_args="--key-header X-API-Key --key the-fixed-key",
         )
 
-        with pytest.raises(DeployRefusedError, match=r"refused the API key from the secret SERVER_KEY"):
+        with pytest.raises(
+            DeployRefusedError, match=r"refused the API key from the secret SERVER_KEY"
+        ):
             deploy(project)
         assert not engine.uploaded
 
@@ -639,7 +660,10 @@ class TestRefusedBeforeUpload:
         ("packages", "match"),
         [
             ('["UnixODBC"]', r"apt_packages: 'UnixODBC' .*lowercase"),
-            ('["https://deb.debian.org/x.deb"]', r"apt_packages: 'https://deb\.debian\.org/x\.deb'"),
+            (
+                '["https://deb.debian.org/x.deb"]',
+                r"apt_packages: 'https://deb\.debian\.org/x\.deb'",
+            ),
             ('["unixodbc=2.3.12-2"]', r"apt_packages: 'unixodbc=2\.3\.12-2' has a version"),
             ('["unixodbc", "unixodbc"]', r"apt_packages: 'unixodbc' is listed twice"),
             (
@@ -757,6 +781,7 @@ class TestRouting:
         with pytest.raises(ProjectCheckError, match=match):
             deploys_mcp_server(tmp_path)
 
+
 class TestToolkitName:
     @pytest.mark.parametrize(
         ("server_name", "toolkit"),
@@ -844,6 +869,7 @@ class TestFrameworkWarning:
 
         assert versions["mcp"]  # the test environment has the MCP SDK
         assert set(versions) == {"fastmcp", "mcp"}
+
 
 def test_refusals_are_value_errors() -> None:
     assert issubclass(DeployRefusedError, ValueError)

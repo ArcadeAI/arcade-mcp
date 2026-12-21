@@ -304,14 +304,24 @@ def test_get_required_secrets_invalid_url(reserved_unreachable_local_url: str) -
         get_required_secrets(invalid_url, "test", "1.0.0", worker_secret=WORKER_SECRET)
 
 
+@pytest.mark.parametrize("source", ["shell", "declared"])
 def test_validation_server_runs_tools_only_for_its_own_secret(
-    valid_server_path: str, monkeypatch: pytest.MonkeyPatch
+    valid_server_path: str, monkeypatch: pytest.MonkeyPatch, source: str
 ) -> None:
-    """The developer's shell can't turn worker auth off, or widen it, during validation."""
-    monkeypatch.setenv("ARCADE_AUTH_DISABLED", "true")
-    monkeypatch.setenv("ARCADE_WORKER_SECRETS", '["another-secret-the-shell-lists-for-dev"]')
+    """Neither the shell nor declared values can turn worker auth off, or widen it."""
+    values = {
+        "ARCADE_AUTH_DISABLED": "true",
+        "ARCADE_WORKER_SECRET": "a-secret-the-developer-set-for-local-use",
+        "ARCADE_WORKER_SECRETS": '["another-secret-the-shell-lists-for-dev"]',
+    }
+    if source == "shell":
+        for name, value in values.items():
+            monkeypatch.setenv(name, value)
     process, port = start_server_process(
-        valid_server_path, debug=False, worker_secret=WORKER_SECRET
+        valid_server_path,
+        debug=False,
+        worker_secret=WORKER_SECRET,
+        env=values if source == "declared" else None,
     )
     base_url = f"http://127.0.0.1:{port}"
 
@@ -337,6 +347,78 @@ def test_validation_server_runs_tools_only_for_its_own_secret(
         except subprocess.TimeoutExpired:
             process.kill()
             process.wait()
+
+
+def _server_that_loads_dotenv_over_the_environment(directory: Path, dotenv: str) -> str:
+    (directory / ".env").write_text(dotenv, encoding="utf-8")
+    entrypoint = directory / "server.py"
+    entrypoint.write_text(
+        """from pathlib import Path
+
+from dotenv import load_dotenv
+
+load_dotenv(Path(__file__).parent / ".env", override=True)
+
+from arcade_mcp_server import MCPApp
+
+app = MCPApp(name="overrides", version="1.0.0")
+
+
+@app.tool(requires_secrets=["MY_SECRET_KEY"])
+def ping() -> str:
+    \"\"\"Answer.\"\"\"
+    return "pong"
+
+
+if __name__ == "__main__":
+    app.run()
+""",
+        encoding="utf-8",
+    )
+    return str(entrypoint)
+
+
+def test_a_server_that_reloads_the_projects_worker_secret_validates(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    project_secret = "the-worker-secret-in-the-projects-dotenv"  # noqa: S105
+    monkeypatch.setenv("ARCADE_WORKER_SECRET", project_secret)
+    entrypoint = _server_that_loads_dotenv_over_the_environment(
+        tmp_path, f"ARCADE_WORKER_SECRET={project_secret}\n"
+    )
+
+    assert verify_server_and_get_metadata(entrypoint) == ("overrides", "1.0.0", {"MY_SECRET_KEY"})
+
+
+def test_a_server_that_swaps_in_an_unknown_worker_secret_is_explained(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.delenv("ARCADE_WORKER_SECRET", raising=False)
+    entrypoint = _server_that_loads_dotenv_over_the_environment(
+        tmp_path, "ARCADE_WORKER_SECRET=a-secret-only-the-server-knows-about\n"
+    )
+
+    with pytest.raises(ValueError, match=r"replaces ARCADE_WORKER_SECRET.*override=True"):
+        verify_server_and_get_metadata(entrypoint)
+
+
+def test_a_server_that_turns_worker_auth_off_itself_validates_with_a_warning(
+    tmp_path: Path, capsys: pytest.CaptureFixture[str]
+) -> None:
+    entrypoint = _server_that_loads_dotenv_over_the_environment(
+        tmp_path, "ARCADE_AUTH_DISABLED=true\n"
+    )
+
+    assert verify_server_and_get_metadata(entrypoint)[2] == {"MY_SECRET_KEY"}
+    assert "turned worker auth off" in " ".join(capsys.readouterr().out.split())
+
+
+def test_a_server_that_keeps_worker_auth_on_validates_without_a_warning(
+    valid_server_path: str, capsys: pytest.CaptureFixture[str]
+) -> None:
+    verify_server_and_get_metadata(valid_server_path)
+
+    assert "turned worker auth off" not in " ".join(capsys.readouterr().out.split())
 
 
 # Tests for verify_server_and_get_metadata (integration tests)
