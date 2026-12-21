@@ -8,20 +8,18 @@ import subprocess
 import sys
 import tarfile
 import time
+import warnings
 from collections import deque
-from collections.abc import Mapping
+from collections.abc import Mapping, Sequence
 from pathlib import Path
 from secrets import token_urlsafe
 from typing import Any, cast
 
 import httpx
 import jwt
-from arcade_core.subprocess_utils import (
-    get_windows_no_window_creationflags,
-    graceful_terminate_process,
-)
+from arcade_core.subprocess_utils import get_windows_no_window_creationflags
 from arcade_mcp_server.settings import find_env_file
-from dotenv import load_dotenv
+from dotenv import dotenv_values, load_dotenv
 from pydantic import BaseModel, Field
 from rich.columns import Columns
 from rich.console import Group
@@ -41,6 +39,7 @@ from arcade_cli.context import (
 )
 from arcade_cli.deploy_config import RUNNER_SETTINGS_PATH
 from arcade_cli.secret import load_env_file
+from arcade_cli.start_command import owned_listeners, stop_process_tree
 from arcade_cli.utils import (
     exit_if_strong_authentication_required,
     get_auth_headers,
@@ -793,14 +792,10 @@ def wait_for_health(
         time.sleep(0.5)
 
     if not is_healthy:
-        graceful_terminate_process(process)
-        try:
-            process.communicate(timeout=2)
-        except subprocess.TimeoutExpired:
-            process.kill()
+        stop_process_tree(process)
 
-        # stdout/stderr are DEVNULL (non-debug) or inherited (debug), so
-        # communicate() never captures output — build a context-appropriate message.
+        # stdout/stderr are DEVNULL (non-debug) or inherited (debug), so there is
+        # no output to show — build a context-appropriate message.
         if debug:
             error_msg = (
                 f"Server failed to become healthy within {timeout} seconds. "
@@ -868,15 +863,35 @@ def get_server_info(base_url: str) -> tuple[str, str]:
 
 def _worker_auth_headers(worker_secret: str) -> dict[str, str]:
     """Sign a request to a worker the way the Arcade Engine does."""
-    token = jwt.encode(
-        {"aud": "worker", "ver": "1", "exp": int(time.time()) + 60},
-        worker_secret,
-        algorithm="HS256",
-    )
+    with warnings.catch_warnings():
+        # PyJWT warns about a short secret, and a project's own may be one.
+        warnings.simplefilter("ignore")
+        token = jwt.encode(
+            {"aud": "worker", "ver": "1", "exp": int(time.time()) + 60},
+            worker_secret,
+            algorithm="HS256",
+        )
     return {"Authorization": f"Bearer {token}"}
 
 
-def _fetch_worker_tools(base_url: str, worker_secret: str) -> list[dict]:
+def _project_worker_secrets(entrypoint: str, process: subprocess.Popen, port: int) -> list[str]:
+    """
+    The secrets the project's own code may have put in place of the one it was started with.
+
+    A token signed with one of these works on every server that shares it, so there are none
+    to try unless ``process`` is what listens on ``port``.
+    """
+    if not {("127.0.0.1", port), ("0.0.0.0", port)} & set(owned_listeners(process.pid)):  # noqa: S104
+        return []
+    env_path = find_env_file(start_dir=Path(entrypoint).resolve().parent)
+    from_file = dotenv_values(env_path) if env_path else {}
+    candidates = (values.get("ARCADE_WORKER_SECRET") for values in (os.environ, from_file))
+    return list(dict.fromkeys(secret for secret in candidates if secret))
+
+
+def _fetch_worker_tools(
+    base_url: str, worker_secret: str, project_secrets: Sequence[str] = ()
+) -> list[dict]:
     """
     List a server's tools through the worker API.
 
@@ -899,15 +914,17 @@ def _fetch_worker_tools(base_url: str, worker_secret: str) -> list[dict]:
         tools: list[dict] = response.json()
         return tools
 
-    for secret in (worker_secret, os.environ.get("ARCADE_WORKER_SECRET")):
-        if secret and response.status_code in (401, 403):
+    for secret in (worker_secret, *project_secrets):
+        if response.status_code in (401, 403):
             response = httpx.get(tools_url, headers=_worker_auth_headers(secret), timeout=10.0)
 
     if response.status_code in (401, 403):
         raise ValueError(
             "the server refused the secret it was started with. Its own code probably replaces "
             "ARCADE_WORKER_SECRET, for example with load_dotenv(override=True). Use "
-            "load_dotenv(override=False), or remove ARCADE_WORKER_SECRET from the file it loads."
+            "load_dotenv(override=False), or remove ARCADE_WORKER_SECRET from the file it loads. "
+            "To deploy without this check, pass --skip-validate and upload the server's secrets "
+            "with `arcade secret set`."
         )
     response.raise_for_status()
     signed_tools: list[dict] = response.json()
@@ -921,6 +938,7 @@ def get_required_secrets(
     debug: bool = False,
     *,
     worker_secret: str,
+    project_secrets: Sequence[str] = (),
 ) -> set[str]:
     """
     Extract required secrets from the /worker/tools endpoint.
@@ -931,6 +949,7 @@ def get_required_secrets(
         server_version: Version of the server (for display purposes)
         debug: Whether to show debug information
         worker_secret: The secret the server was started with
+        project_secrets: Secrets the server's own code may have replaced it with
 
     Returns:
         Set of required secret keys
@@ -939,7 +958,7 @@ def get_required_secrets(
         ValueError: If secrets extraction fails
     """
     try:
-        tools_data = _fetch_worker_tools(base_url, worker_secret)
+        tools_data = _fetch_worker_tools(base_url, worker_secret, project_secrets)
 
         required_secrets = set()
         for tool in tools_data:
@@ -1005,20 +1024,20 @@ def verify_server_and_get_metadata(
         server_name, server_version = get_server_info(base_url)
 
         required_secrets = get_required_secrets(
-            base_url, server_name, server_version, debug, worker_secret=worker_secret
+            base_url,
+            server_name,
+            server_version,
+            debug,
+            worker_secret=worker_secret,
+            project_secrets=_project_worker_secrets(entrypoint, process, port),
         )
         console.print(f"✓ Found {len(required_secrets)} required secret(s)", style="green")
 
         return server_name, server_version, required_secrets
 
     finally:
-        # Always stop the server
-        graceful_terminate_process(process)
-        try:
-            process.wait(timeout=5)
-        except subprocess.TimeoutExpired:
-            process.kill()
-            process.wait()
+        # Always stop the server, with any process it started, such as a reloader's child.
+        stop_process_tree(process)
 
         if debug:
             console.print("✓ Server stopped", style="green")

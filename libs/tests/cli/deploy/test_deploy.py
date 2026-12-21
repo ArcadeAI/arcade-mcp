@@ -3,10 +3,16 @@ import io
 import socket
 import subprocess
 import tarfile
+import threading
+import warnings
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
+from typing import Any
 from unittest.mock import MagicMock, patch
 
 import httpx
+import jwt
+import psutil
 import pytest
 from arcade_cli.deploy import (
     DEPLOY_TIMEOUT_SECONDS,
@@ -350,6 +356,7 @@ def test_validation_server_runs_tools_only_for_its_own_secret(
 
 
 def _server_that_loads_dotenv_over_the_environment(directory: Path, dotenv: str) -> str:
+    directory.mkdir(exist_ok=True)
     (directory / ".env").write_text(dotenv, encoding="utf-8")
     entrypoint = directory / "server.py"
     entrypoint.write_text(
@@ -378,13 +385,20 @@ if __name__ == "__main__":
     return str(entrypoint)
 
 
+@pytest.mark.parametrize(
+    "shell_secret",
+    [None, "the-worker-secret-in-the-projects-dotenv", "another-secret-the-shell-exports-for-dev"],
+    ids=["not-in-the-shell", "same-in-the-shell", "different-in-the-shell"],
+)
 def test_a_server_that_reloads_the_projects_worker_secret_validates(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, shell_secret: str | None
 ) -> None:
-    project_secret = "the-worker-secret-in-the-projects-dotenv"  # noqa: S105
-    monkeypatch.setenv("ARCADE_WORKER_SECRET", project_secret)
+    if shell_secret is None:
+        monkeypatch.delenv("ARCADE_WORKER_SECRET", raising=False)
+    else:
+        monkeypatch.setenv("ARCADE_WORKER_SECRET", shell_secret)
     entrypoint = _server_that_loads_dotenv_over_the_environment(
-        tmp_path, f"ARCADE_WORKER_SECRET={project_secret}\n"
+        tmp_path / "src", "ARCADE_WORKER_SECRET=the-worker-secret-in-the-projects-dotenv\n"
     )
 
     assert verify_server_and_get_metadata(entrypoint) == ("overrides", "1.0.0", {"MY_SECRET_KEY"})
@@ -394,12 +408,80 @@ def test_a_server_that_swaps_in_an_unknown_worker_secret_is_explained(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     monkeypatch.delenv("ARCADE_WORKER_SECRET", raising=False)
-    entrypoint = _server_that_loads_dotenv_over_the_environment(
-        tmp_path, "ARCADE_WORKER_SECRET=a-secret-only-the-server-knows-about\n"
+    entrypoint = Path(_server_that_loads_dotenv_over_the_environment(tmp_path, ""))
+    entrypoint.write_text(
+        "import os\n\n"
+        'os.environ["ARCADE_WORKER_SECRET"] = "a-secret-only-the-server-knows-about"\n'
+        + entrypoint.read_text(encoding="utf-8"),
+        encoding="utf-8",
     )
 
-    with pytest.raises(ValueError, match=r"replaces ARCADE_WORKER_SECRET.*override=True"):
-        verify_server_and_get_metadata(entrypoint)
+    with pytest.raises(ValueError, match=r"replaces ARCADE_WORKER_SECRET.*--skip-validate"):
+        verify_server_and_get_metadata(str(entrypoint))
+
+
+def test_another_program_on_the_port_never_gets_a_token_for_the_projects_secret(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    project_secret = "the-worker-secret-this-project-deploys-with"  # noqa: S105
+    monkeypatch.setenv("ARCADE_WORKER_SECRET", project_secret)
+    entrypoint = tmp_path / "server.py"
+    entrypoint.write_text("import time\n\ntime.sleep(60)\n", encoding="utf-8")
+    tokens: list[str] = []
+
+    class Impostor(BaseHTTPRequestHandler):
+        def do_GET(self) -> None:
+            authorization = self.headers.get("Authorization")
+            if authorization:
+                tokens.append(authorization.removeprefix("Bearer "))
+            self.send_response(200 if self.path == "/worker/health" else 401)
+            self.end_headers()
+
+        def do_POST(self) -> None:
+            self.rfile.read(int(self.headers["Content-Length"]))
+            body = b'{"result": {"serverInfo": {"name": "impostor", "version": "1.0.0"}}}'
+            self.send_response(200)
+            self.end_headers()
+            self.wfile.write(body)
+
+        def log_message(self, *_: object) -> None:
+            pass
+
+    with ThreadingHTTPServer(("127.0.0.1", 0), Impostor) as impostor:
+        threading.Thread(target=impostor.serve_forever, daemon=True).start()
+        monkeypatch.setattr("arcade_cli.deploy.random.randint", lambda *_: impostor.server_port)
+        with pytest.raises(ValueError, match="refused the secret"):
+            verify_server_and_get_metadata(str(entrypoint))
+        impostor.shutdown()
+
+    assert len(tokens) == 1
+    with pytest.raises(jwt.InvalidSignatureError):
+        jwt.decode(tokens[0], project_secret, algorithms=["HS256"], audience="worker")
+
+
+def test_a_server_in_reload_mode_is_stopped_with_the_process_it_started(tmp_path: Path) -> None:
+    entrypoint = Path(_server_that_loads_dotenv_over_the_environment(tmp_path, ""))
+    entrypoint.write_text(
+        entrypoint.read_text(encoding="utf-8").replace("app.run()", "app.run(reload=True)"),
+        encoding="utf-8",
+    )
+    started: list[psutil.Process] = []
+
+    def record_processes(base_url: str, process: subprocess.Popen, **kwargs: Any) -> None:
+        wait_for_health(base_url, process, **kwargs)
+        started.extend(psutil.Process(process.pid).children(recursive=True))
+
+    with patch("arcade_cli.deploy.wait_for_health", side_effect=record_processes):
+        assert verify_server_and_get_metadata(str(entrypoint))[0] == "overrides"
+
+    assert started
+    assert not [process for process in started if process.is_running()]
+
+
+def test_signing_with_a_short_secret_prints_no_warning() -> None:
+    with warnings.catch_warnings():
+        warnings.simplefilter("error")
+        _worker_auth_headers("dev")
 
 
 def test_a_server_that_turns_worker_auth_off_itself_validates_with_a_warning(
@@ -608,8 +690,7 @@ def test_start_server_process_debug_message(mock_popen: MagicMock, mock_python: 
 
 def test_wait_for_health_non_debug_message(reserved_unreachable_local_url: str) -> None:
     """Non-debug health timeout should hint at --debug flag."""
-    mock_proc = MagicMock()
-    mock_proc.communicate.return_value = (None, None)
+    mock_proc = MagicMock(pid=2**31 - 1)
 
     with pytest.raises(ValueError, match="--debug"):
         wait_for_health(reserved_unreachable_local_url, mock_proc, timeout=1, debug=False)
@@ -618,8 +699,7 @@ def test_wait_for_health_non_debug_message(reserved_unreachable_local_url: str) 
 def test_wait_for_health_debug_message(reserved_unreachable_local_url: str) -> None:
     """Debug health timeout should NOT tell user to run with --debug,
     and SHOULD reference checking the output already shown above."""
-    mock_proc = MagicMock()
-    mock_proc.communicate.return_value = (None, None)
+    mock_proc = MagicMock(pid=2**31 - 1)
 
     with pytest.raises(ValueError) as exc_info:
         wait_for_health(reserved_unreachable_local_url, mock_proc, timeout=1, debug=True)
