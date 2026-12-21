@@ -10,6 +10,7 @@ import httpx
 import pytest
 from arcade_cli.deploy import (
     DEPLOY_TIMEOUT_SECONDS,
+    _worker_auth_headers,
     create_package_archive,
     deploy_server_to_engine,
     fetch_oauth_callback_url,
@@ -20,6 +21,8 @@ from arcade_cli.deploy import (
     verify_server_and_get_metadata,
     wait_for_health,
 )
+
+WORKER_SECRET = "test-worker-secret-at-least-32-bytes"
 
 # Fixtures
 
@@ -168,7 +171,9 @@ def test_create_package_archive_excludes_files(tmp_path: Path) -> None:
 
 def test_wait_for_health_success(valid_server_path: str, capsys) -> None:
     """Test waiting for a healthy server."""
-    process, port = start_server_process(valid_server_path, debug=False)
+    process, port = start_server_process(
+        valid_server_path, debug=False, worker_secret=WORKER_SECRET
+    )
     base_url = f"http://127.0.0.1:{port}"
 
     try:
@@ -185,7 +190,9 @@ def test_wait_for_health_success(valid_server_path: str, capsys) -> None:
 
 def test_wait_for_health_process_dies(valid_server_path: str) -> None:
     """Test handling when process dies during health check."""
-    process, port = start_server_process(valid_server_path, debug=False)
+    process, port = start_server_process(
+        valid_server_path, debug=False, worker_secret=WORKER_SECRET
+    )
     base_url = f"http://127.0.0.1:{port}"
 
     # Kill the process immediately
@@ -202,7 +209,9 @@ def test_wait_for_health_process_dies(valid_server_path: str) -> None:
 
 def test_get_server_info_success(valid_server_path: str, capsys) -> None:
     """Test extracting server info from a running server."""
-    process, port = start_server_process(valid_server_path, debug=False)
+    process, port = start_server_process(
+        valid_server_path, debug=False, worker_secret=WORKER_SECRET
+    )
     base_url = f"http://127.0.0.1:{port}"
 
     try:
@@ -236,14 +245,18 @@ def test_get_server_info_invalid_url(reserved_unreachable_local_url: str) -> Non
 
 def test_get_required_secrets_with_secrets(valid_server_path: str, capsys) -> None:
     """Test extracting required secrets from server tools."""
-    process, port = start_server_process(valid_server_path, debug=False)
+    process, port = start_server_process(
+        valid_server_path, debug=False, worker_secret=WORKER_SECRET
+    )
     base_url = f"http://127.0.0.1:{port}"
 
     try:
         # Wait for server to be healthy first
         wait_for_health(base_url, process, timeout=10)
 
-        secrets = get_required_secrets(base_url, "simpleserver", "1.0.0", debug=True)
+        secrets = get_required_secrets(
+            base_url, "simpleserver", "1.0.0", debug=True, worker_secret=WORKER_SECRET
+        )
         assert "MY_SECRET_KEY" in secrets
     finally:
         # Clean up
@@ -257,14 +270,18 @@ def test_get_required_secrets_with_secrets(valid_server_path: str, capsys) -> No
 
 def test_get_required_secrets_no_secrets(valid_server_path: str) -> None:
     """Test getting secrets returns set even when checking actual tools."""
-    process, port = start_server_process(valid_server_path, debug=False)
+    process, port = start_server_process(
+        valid_server_path, debug=False, worker_secret=WORKER_SECRET
+    )
     base_url = f"http://127.0.0.1:{port}"
 
     try:
         # Wait for server to be healthy first
         wait_for_health(base_url, process, timeout=10)
 
-        secrets = get_required_secrets(base_url, "simpleserver", "1.0.0", debug=False)
+        secrets = get_required_secrets(
+            base_url, "simpleserver", "1.0.0", debug=False, worker_secret=WORKER_SECRET
+        )
 
         assert len(secrets) == 1
     finally:
@@ -284,7 +301,42 @@ def test_get_required_secrets_invalid_url(reserved_unreachable_local_url: str) -
     with pytest.raises(
         ValueError, match="Failed to extract tool secrets from /worker/tools endpoint"
     ):
-        get_required_secrets(invalid_url, "test", "1.0.0")
+        get_required_secrets(invalid_url, "test", "1.0.0", worker_secret=WORKER_SECRET)
+
+
+def test_validation_server_runs_tools_only_for_its_own_secret(
+    valid_server_path: str, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """The developer's shell can't turn worker auth off, or widen it, during validation."""
+    monkeypatch.setenv("ARCADE_AUTH_DISABLED", "true")
+    monkeypatch.setenv("ARCADE_WORKER_SECRETS", '["another-secret-the-shell-lists-for-dev"]')
+    process, port = start_server_process(
+        valid_server_path, debug=False, worker_secret=WORKER_SECRET
+    )
+    base_url = f"http://127.0.0.1:{port}"
+
+    def invoke(headers: dict[str, str]) -> int:
+        return httpx.post(
+            f"{base_url}/worker/tools/invoke",
+            headers=headers,
+            json={"tool": {"name": "Greet", "toolkit": "Simpleserver"}, "inputs": {"name": "x"}},
+            timeout=10,
+        ).status_code
+
+    try:
+        wait_for_health(base_url, process, timeout=10)
+        assert invoke({}) in (401, 403)
+        assert httpx.get(f"{base_url}/worker/tools", timeout=10).status_code in (401, 403)
+        assert invoke(_worker_auth_headers("temp-validation-secret")) == 401
+        assert invoke(_worker_auth_headers("another-secret-the-shell-lists-for-dev")) == 401
+        assert invoke(_worker_auth_headers(WORKER_SECRET)) == 200
+    finally:
+        process.terminate()
+        try:
+            process.wait(timeout=5)
+        except subprocess.TimeoutExpired:
+            process.kill()
+            process.wait()
 
 
 # Tests for verify_server_and_get_metadata (integration tests)
@@ -312,6 +364,19 @@ def test_verify_server_and_get_metadata_with_debug(valid_server_path: str, capsy
     assert server_name == "simpleserver"
     assert server_version == "1.0.0"
     assert "MY_SECRET_KEY" in required_secrets
+
+
+def test_each_validation_uses_a_new_worker_secret(valid_server_path: str) -> None:
+    with patch(
+        "arcade_cli.deploy.start_server_process", side_effect=ValueError("not started")
+    ) as start:
+        for _ in range(2):
+            with pytest.raises(ValueError, match="not started"):
+                verify_server_and_get_metadata(valid_server_path)
+
+    first, second = (call.kwargs["worker_secret"] for call in start.call_args_list)
+    assert first != second
+    assert len(first) >= 32
 
 
 # Tests for deploy_server_to_engine
@@ -439,7 +504,7 @@ def test_start_server_process_non_debug_message(
     mock_popen.return_value = mock_proc
 
     with pytest.raises(ValueError, match="--debug"):
-        start_server_process("server.py", debug=False)
+        start_server_process("server.py", debug=False, worker_secret=WORKER_SECRET)
 
 
 @patch("arcade_cli.deploy.find_python_interpreter")
@@ -452,7 +517,7 @@ def test_start_server_process_debug_message(mock_popen: MagicMock, mock_python: 
     mock_popen.return_value = mock_proc
 
     with pytest.raises(ValueError) as exc_info:
-        start_server_process("server.py", debug=True)
+        start_server_process("server.py", debug=True, worker_secret=WORKER_SECRET)
 
     msg = str(exc_info.value)
     assert "--debug" not in msg, "Debug mode error must not tell user to re-run with --debug"

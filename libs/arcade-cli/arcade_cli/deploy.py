@@ -11,9 +11,11 @@ import time
 from collections import deque
 from collections.abc import Mapping
 from pathlib import Path
+from secrets import token_urlsafe
 from typing import Any, cast
 
 import httpx
+import jwt
 from arcade_core.subprocess_utils import (
     get_windows_no_window_creationflags,
     graceful_terminate_process,
@@ -687,6 +689,7 @@ def start_server_process(
     entrypoint: str,
     debug: bool = False,
     *,
+    worker_secret: str,
     python: Path | None = None,
     env: dict[str, str] | None = None,
 ) -> tuple[subprocess.Popen, int]:
@@ -696,6 +699,7 @@ def start_server_process(
     Args:
         entrypoint: Path to the entrypoint file that runs the MCPApp instance
         debug: Whether to show debug information
+        worker_secret: The secret that signs requests to the server's /worker/* routes
         python: The interpreter to run it with; by default the project's .venv, else the
             system Python
         env: Values to add to its environment, such as the declared environment and secrets
@@ -715,8 +719,9 @@ def start_server_process(
         "ARCADE_SERVER_HOST": "localhost",
         "ARCADE_SERVER_PORT": str(port),
         "ARCADE_SERVER_TRANSPORT": "http",
-        "ARCADE_AUTH_DISABLED": "true",
-        "ARCADE_WORKER_SECRET": "temp-validation-secret",
+        "ARCADE_AUTH_DISABLED": "false",
+        "ARCADE_WORKER_SECRET": worker_secret,
+        "ARCADE_WORKER_SECRETS": "",
     }
 
     # Use the project's Python environment, not the CLI's isolated environment.
@@ -861,8 +866,23 @@ def get_server_info(base_url: str) -> tuple[str, str]:
         return server_name, server_version
 
 
+def _worker_auth_headers(worker_secret: str) -> dict[str, str]:
+    """Sign a request to a worker the way the Arcade Engine does."""
+    token = jwt.encode(
+        {"aud": "worker", "ver": "1", "exp": int(time.time()) + 60},
+        worker_secret,
+        algorithm="HS256",
+    )
+    return {"Authorization": f"Bearer {token}"}
+
+
 def get_required_secrets(
-    base_url: str, server_name: str, server_version: str, debug: bool = False
+    base_url: str,
+    server_name: str,
+    server_version: str,
+    debug: bool = False,
+    *,
+    worker_secret: str,
 ) -> set[str]:
     """
     Extract required secrets from the /worker/tools endpoint.
@@ -872,6 +892,7 @@ def get_required_secrets(
         server_name: Name of the server (for display purposes)
         server_version: Version of the server (for display purposes)
         debug: Whether to show debug information
+        worker_secret: The secret the server was started with
 
     Returns:
         Set of required secret keys
@@ -882,7 +903,9 @@ def get_required_secrets(
     tools_url = f"{base_url}/worker/tools"
 
     try:
-        tools_response = httpx.get(tools_url, timeout=10.0)
+        tools_response = httpx.get(
+            tools_url, headers=_worker_auth_headers(worker_secret), timeout=10.0
+        )
         tools_response.raise_for_status()
         tools_data = tools_response.json()
 
@@ -937,7 +960,10 @@ def verify_server_and_get_metadata(
     Raises:
         ValueError: If the server fails to start or metadata extraction fails
     """
-    process, port = start_server_process(entrypoint, debug, python=python, env=env)
+    worker_secret = token_urlsafe(32)
+    process, port = start_server_process(
+        entrypoint, debug, worker_secret=worker_secret, python=python, env=env
+    )
     console.print(f"✓ Server started on port {port}", style="green")
     base_url = f"http://127.0.0.1:{port}"
 
@@ -946,7 +972,9 @@ def verify_server_and_get_metadata(
 
         server_name, server_version = get_server_info(base_url)
 
-        required_secrets = get_required_secrets(base_url, server_name, server_version, debug)
+        required_secrets = get_required_secrets(
+            base_url, server_name, server_version, debug, worker_secret=worker_secret
+        )
         console.print(f"✓ Found {len(required_secrets)} required secret(s)", style="green")
 
         return server_name, server_version, required_secrets

@@ -18,6 +18,7 @@ from arcade_cli import deploy, deploy_arcade, deploy_mcp
 from arcade_cli.context import DeploymentsRunner
 from arcade_cli.deploy import (
     DeployRefusedError,
+    _worker_auth_headers,
     deploy_server_logic,
     start_server_process,
     wait_for_health,
@@ -29,6 +30,7 @@ from arcade_core.subprocess_utils import graceful_terminate_process
 
 VALID_SERVER = Path(__file__).parent / "test_servers" / "valid_server"
 SECRET_VALUE = "sk-very-secret-value-1234"
+WORKER_SECRET = "test-worker-secret-at-least-32-bytes"
 PY312 = [DeploymentsRunner(language="python", version="3.12", platform="musllinux_1_2")]
 
 # A server whose tool reads a declared value from os.environ; it won't start without them.
@@ -172,13 +174,17 @@ class TestDeployConfig:
         env = {"REGION": "us-east", "SNOWFLAKE_TOKEN": SECRET_VALUE}
 
         process, port = start_server_process(
-            str(project / "server.py"), python=Path(sys.executable), env=env
+            str(project / "server.py"),
+            worker_secret=WORKER_SECRET,
+            python=Path(sys.executable),
+            env=env,
         )
         try:
             base_url = f"http://127.0.0.1:{port}"
             wait_for_health(base_url, process, timeout=20)
             response = httpx.post(
                 f"{base_url}/worker/tools/invoke",
+                headers=_worker_auth_headers(WORKER_SECRET),
                 json={
                     "execution_id": "test",
                     "tool": {"name": "Region", "toolkit": "Envserver"},
