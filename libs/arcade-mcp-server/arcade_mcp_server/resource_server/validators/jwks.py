@@ -180,12 +180,13 @@ class JWKSTokenValidator(ResourceServerValidator):
         try:
             response = await self._http_client.get(self.jwks_uri)
             response.raise_for_status()
-            self._jwks_cache = response.json()
+            jwks: dict[str, Any] = response.json()
+            self._jwks_cache = jwks
             self._cache_timestamp = current_time
         except httpx.HTTPError as e:
             raise AuthenticationError(f"Failed to fetch JWKS: {e}") from e
         else:
-            return self._jwks_cache
+            return jwks
 
     def _get_headers_without_verification(self, token: str) -> dict[str, Any]:
         """Extract header from JWT without verification.
