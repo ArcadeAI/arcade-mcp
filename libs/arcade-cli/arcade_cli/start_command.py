@@ -654,7 +654,7 @@ def _owned_loopback_ports(pid: int) -> tuple[list[int], list[int]]:
     ipv4: set[int] = set()
     ipv6: set[int] = set()
     other: list[str] = []
-    for host, port in _owned_listeners(pid):
+    for host, port in owned_listeners(pid):
         if not _is_loopback(host):
             other.append(f"[{host}]:{port}" if ":" in host else f"{host}:{port}")
         elif ":" in host:
@@ -669,7 +669,8 @@ def _owned_loopback_ports(pid: int) -> tuple[list[int], list[int]]:
     return sorted(ipv4), sorted(ipv6)
 
 
-def _owned_listeners(pid: int) -> Iterable[tuple[str, int]]:
+def owned_listeners(pid: int) -> Iterable[tuple[str, int]]:
+    """The TCP addresses ``pid`` and the processes it started listen on."""
     try:
         root = psutil.Process(pid)
         processes = [root, *root.children(recursive=True)]
