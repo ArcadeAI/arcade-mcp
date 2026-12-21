@@ -122,6 +122,7 @@ def _validate_origin(request: Request, allowed_origins: list[str] | None) -> Res
     return None
 
 
+ALLOWED_ORIGINS_SETTING = "MCP_TRANSPORT_ALLOWED_ORIGINS"
 ALLOWED_HOSTS_SETTING = "MCP_TRANSPORT_ALLOWED_HOSTS"
 
 HOST_NOT_ALLOWED_MESSAGE = (
@@ -523,10 +524,18 @@ class HTTPSessionManager:
 
     async def reject_disallowed_origin(self, scope: Scope, receive: Receive, send: Send) -> bool:
         """Send a 403 and return True if this request's Origin is not allowed."""
+        request = Request(scope, receive)
         allowed_origins = getattr(self.server, "allowed_origins", None)
-        origin_error = _validate_origin(Request(scope, receive), allowed_origins)
+        origin_error = _validate_origin(request, allowed_origins)
         if origin_error is None:
             return False
+        logger.warning(
+            "Rejected a request to %s with Origin %r. If it came from a web page of yours, "
+            "add its origin to %s.",
+            request.url.path,
+            request.headers.get("origin", "")[:255],
+            ALLOWED_ORIGINS_SETTING,
+        )
         await origin_error(scope, receive, send)
         return True
 

@@ -199,7 +199,8 @@ def create_arcade_mcp(
             resource server's canonical URL, or listed in allowed_hosts
             (MCP_TRANSPORT_ALLOWED_HOSTS); so does /worker/* when worker auth is disabled.
             A non-loopback bind is not checked. When None, the check applies to each
-            connection that arrives on a loopback address.
+            connection that arrives on a loopback address. The Origin header is checked on
+            every bind, on /mcp and, when worker auth is disabled, on /worker/*.
         **kwargs: Additional configuration options
     """
     if mcp_settings is None:

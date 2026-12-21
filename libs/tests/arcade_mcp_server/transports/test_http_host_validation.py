@@ -621,6 +621,7 @@ class TestWorkerRoutes:
             )
         assert resp.status_code == 200, resp.text
 
+    @pytest.mark.parametrize("origin", ["https://attacker.example", "null"])
     @pytest.mark.parametrize("bind_host", ["127.0.0.1", "0.0.0.0", None])  # noqa: S104
     @pytest.mark.parametrize(
         ("method", "path", "body"),
@@ -632,7 +633,14 @@ class TestWorkerRoutes:
         ],
     )
     def test_auth_disabled_foreign_origin_is_rejected(
-        self, tool_catalog, bind_host: str | None, method: str, path: str, body: dict | None
+        self,
+        tool_catalog,
+        caplog: pytest.LogCaptureFixture,
+        origin: str,
+        bind_host: str | None,
+        method: str,
+        path: str,
+        body: dict | None,
     ) -> None:
         app = create_arcade_mcp(
             tool_catalog, mcp_settings=self._settings(auth_disabled=True), bind_host=bind_host
@@ -642,11 +650,13 @@ class TestWorkerRoutes:
             resp = client.request(
                 method,
                 path,
-                headers={"Origin": "https://attacker.example", "Content-Type": "text/plain"},
+                headers={"Origin": origin, "Content-Type": "text/plain"},
                 content=json.dumps(body) if body is not None else None,
             )
         assert resp.status_code == 403, resp.text
         assert resp.json()["error"]["message"] == "Forbidden: Origin not allowed"
+        assert f"Origin {origin!r}" in caplog.text
+        assert "MCP_TRANSPORT_ALLOWED_ORIGINS" in caplog.text
 
     def test_auth_disabled_configured_origin_is_accepted(self, tool_catalog) -> None:
         settings = self._settings(auth_disabled=True)

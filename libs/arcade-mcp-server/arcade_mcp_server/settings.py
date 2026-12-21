@@ -148,7 +148,12 @@ class TransportSettings(BaseSettings):
     )
     allowed_origins: list[str] | None = Field(
         default=None,
-        description="Allowed Origin headers (comma-separated). None = reject any Origin. ['*'] = allow all.",
+        description=(
+            "Origin headers accepted on /mcp, and on /worker/* when worker auth is disabled "
+            "(comma-separated). None = reject any Origin. ['*'] = allow all. Requests without "
+            "an Origin header are always accepted. /worker/* sends no CORS headers, so a page "
+            "on an allowed origin still can't read its responses."
+        ),
     )
     allowed_hosts: list[str] | None = Field(
         default=None,
