@@ -553,7 +553,7 @@ class TestCreateArcadeMcp:
 
 
 class TestWorkerRoutes:
-    """/worker/* is checked only when worker auth is disabled."""
+    """Host and Origin are checked on /worker/* only when worker auth is disabled."""
 
     @staticmethod
     def _settings(*, auth_disabled: bool) -> MCPSettings:
@@ -620,6 +620,75 @@ class TestWorkerRoutes:
                 "/worker/tools/invoke", headers={"Host": "engine.example"}, json=WORKER_INVOKE
             )
         assert resp.status_code == 200, resp.text
+
+    @pytest.mark.parametrize("origin", ["https://attacker.example", "null"])
+    @pytest.mark.parametrize("bind_host", ["127.0.0.1", "0.0.0.0", None])  # noqa: S104
+    @pytest.mark.parametrize(
+        ("method", "path", "body"),
+        [
+            ("GET", "/worker/tools", None),
+            ("POST", "/worker/tools/invoke", WORKER_INVOKE),
+            ("POST", "/worker/resources/list", {}),
+            ("POST", "/worker/resources/read", {"uri": "ui://missing"}),
+        ],
+    )
+    def test_auth_disabled_foreign_origin_is_rejected(
+        self,
+        tool_catalog,
+        caplog: pytest.LogCaptureFixture,
+        origin: str,
+        bind_host: str | None,
+        method: str,
+        path: str,
+        body: dict | None,
+    ) -> None:
+        app = create_arcade_mcp(
+            tool_catalog, mcp_settings=self._settings(auth_disabled=True), bind_host=bind_host
+        )
+        # A page can send text/plain cross-origin without a preflight.
+        with TestClient(app, base_url="http://127.0.0.1:8000") as client:
+            resp = client.request(
+                method,
+                path,
+                headers={"Origin": origin, "Content-Type": "text/plain"},
+                content=json.dumps(body) if body is not None else None,
+            )
+        assert resp.status_code == 403, resp.text
+        assert resp.json()["error"]["message"] == "Forbidden: Origin not allowed"
+        assert f"Origin {origin!r}" in caplog.text
+        assert "MCP_TRANSPORT_ALLOWED_ORIGINS" in caplog.text
+
+    def test_auth_disabled_configured_origin_is_accepted(self, tool_catalog) -> None:
+        settings = self._settings(auth_disabled=True)
+        settings.transport.allowed_origins = ["http://localhost:3000"]
+        app = create_arcade_mcp(tool_catalog, mcp_settings=settings, bind_host="127.0.0.1")
+        with TestClient(app, base_url="http://127.0.0.1:8000") as client:
+            allowed = client.post(
+                "/worker/tools/invoke",
+                headers={"Origin": "http://localhost:3000"},
+                json=WORKER_INVOKE,
+            )
+            other = client.post(
+                "/worker/tools/invoke",
+                headers={"Origin": "https://attacker.example"},
+                json=WORKER_INVOKE,
+            )
+        assert allowed.status_code == 200, allowed.text
+        assert allowed.json()["success"] is True
+        assert other.status_code == 403, other.text
+
+    def test_jwt_protected_worker_routes_are_not_origin_checked(self, tool_catalog) -> None:
+        app = create_arcade_mcp(
+            tool_catalog, mcp_settings=self._settings(auth_disabled=False), bind_host="127.0.0.1"
+        )
+        with TestClient(app, base_url="http://127.0.0.1:8000") as client:
+            invoke = client.post(
+                "/worker/tools/invoke",
+                headers={"Origin": "https://attacker.example"},
+                json=WORKER_INVOKE,
+            )
+        # No JWT: the worker's own auth answers, not the Origin check.
+        assert invoke.status_code == 401, invoke.text
 
     def test_jwt_protected_worker_routes_are_not_host_checked(self, tool_catalog) -> None:
         app = create_arcade_mcp(
