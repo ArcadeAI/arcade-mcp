@@ -1,4 +1,5 @@
 import logging
+from collections.abc import Mapping
 from datetime import datetime, timezone
 from typing import Any
 from urllib.parse import urlparse
@@ -91,9 +92,14 @@ class MicrosoftGraphErrorAdapter:
         Returns:
             The number of milliseconds to wait before retry
         """
+        headers = None
         if hasattr(error, "response") and hasattr(error.response, "headers"):
             headers = error.response.headers
+        elif isinstance(getattr(error, "response_headers", None), Mapping):
+            # kiota's APIError has no `response`; kiota-http puts the headers here
+            headers = error.response_headers
 
+        if headers is not None:
             retry_after = headers.get("Retry-After", headers.get("retry-after"))
             if retry_after:
                 try:
@@ -101,8 +107,10 @@ class MicrosoftGraphErrorAdapter:
                     if retry_after.isdigit():
                         return int(retry_after) * 1000
                     # Otherwise try to parse as date
-                    dt = datetime.strptime(retry_after, "%a, %d %b %Y %H:%M:%S %Z")
-                    return int((dt - datetime.now(timezone.utc)).total_seconds() * 1000)
+                    dt = datetime.strptime(retry_after, "%a, %d %b %Y %H:%M:%S %Z").replace(
+                        tzinfo=timezone.utc
+                    )
+                    return max(int((dt - datetime.now(timezone.utc)).total_seconds() * 1000), 0)
                 except Exception:
                     logger.warning(
                         f"Failed to parse retry-after header: {retry_after}. Defaulting to 1000ms."

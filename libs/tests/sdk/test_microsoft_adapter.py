@@ -1,8 +1,17 @@
 from datetime import datetime, timezone
+from types import SimpleNamespace
 from unittest.mock import Mock, patch
 
+import httpx
+import pytest
 from arcade_core.errors import UpstreamError, UpstreamRateLimitError
 from arcade_tdk.providers.microsoft.error_adapter import MicrosoftGraphErrorAdapter
+
+
+class _FrozenDatetime(datetime):
+    @classmethod
+    def now(cls, tz=None):
+        return datetime(2029, 1, 1, 11, 58, 0, tzinfo=tz)
 
 
 class TestMicrosoftGraphErrorAdapter:
@@ -126,6 +135,37 @@ class TestMicrosoftGraphErrorAdapter:
 
         result = self.adapter._get_retry_after_milliseconds(mock_error)
         assert result == 1_000
+
+    def test_map_api_error_rate_limit_reads_response_headers(self):
+        """kiota's APIError has no `response`; kiota-http puts the headers on `response_headers`."""
+        error = SimpleNamespace(
+            message="Too many requests",
+            response_status_code=429,
+            response_headers=httpx.Headers({"retry-after": "30"}),
+        )
+
+        result = self.adapter._map_api_error(error)
+
+        assert isinstance(result, UpstreamRateLimitError)
+        assert result.retry_after_ms == 30_000
+
+    def test_parse_retry_after_with_http_date(self):
+        """An HTTP-date Retry-After is read as the time left until that date."""
+        error = SimpleNamespace(
+            response_headers=httpx.Headers({"Retry-After": "Mon, 01 Jan 2029 12:00:00 GMT"})
+        )
+
+        with patch("arcade_tdk.providers.microsoft.error_adapter.datetime", _FrozenDatetime):
+            assert self.adapter._get_retry_after_milliseconds(error) == 120_000
+
+    def test_parse_retry_after_with_past_http_date(self):
+        """An HTTP-date Retry-After that has already passed means no wait."""
+        error = SimpleNamespace(
+            response_headers=httpx.Headers({"Retry-After": "Mon, 01 Jan 2029 11:00:00 GMT"})
+        )
+
+        with patch("arcade_tdk.providers.microsoft.error_adapter.datetime", _FrozenDatetime):
+            assert self.adapter._get_retry_after_milliseconds(error) == 0
 
     def test_extract_error_details_standard_structure(self):
         """Test extracting error details from standard Microsoft Graph error structure."""
@@ -729,3 +769,24 @@ class TestMicrosoftGraphErrorAdapter:
         assert "Invalid request syntax" in result.developer_message
         assert "Microsoft Graph error code: BadRequest" in result.developer_message
         assert "Inner error:" in result.developer_message
+
+
+class TestMicrosoftGraphErrorAdapterWithRealApiError:
+    """Run the adapter on kiota's own APIError class.
+
+    kiota-abstractions is not an arcade-tdk dependency, so this test skips when it is absent
+    (as in CI).
+    """
+
+    def test_rate_limit_uses_retry_after_from_response_headers(self):
+        api_error = pytest.importorskip("kiota_abstractions.api_error")
+        exc = api_error.APIError(
+            message="Too many requests",
+            response_status_code=429,
+            response_headers={"Retry-After": "30"},
+        )
+
+        result = MicrosoftGraphErrorAdapter().from_exception(exc)
+
+        assert isinstance(result, UpstreamRateLimitError)
+        assert result.retry_after_ms == 30_000
