@@ -526,7 +526,7 @@ class TestTarget:
     def test_a_wheel_for_another_platform_is_refused_by_name(self, tmp_path: Path) -> None:
         wheel = BundledWheel(
             "acme-geo", "0.9.0", "acme_geo-0.9.0-cp312-cp312-macosx_11_0_arm64.whl", "x", 1,
-            tmp_path / "w", "acme",
+            tmp_path / "w", "acme", True,
         )  # fmt: skip
 
         with pytest.raises(
@@ -536,8 +536,9 @@ class TestTarget:
 
     def test_a_newer_glibc_than_the_runners_is_refused(self, tmp_path: Path) -> None:
         wheel = BundledWheel(
-            "a", "1", "a-1-cp312-cp312-manylinux_2_42_x86_64.whl", "x", 1, tmp_path / "w", "acme"
-        )
+            "a", "1", "a-1-cp312-cp312-manylinux_2_42_x86_64.whl", "x", 1,
+            tmp_path / "w", "acme", True,
+        )  # fmt: skip
 
         with pytest.raises(BundleRefusedError):
             check_wheel_tags([wheel], X86)
@@ -680,6 +681,28 @@ class TestPacking:
         assert 'other = { git = "https://github.com/acme/other" }' in packed
         assert (project / "pyproject.toml").read_text() == UV_LOCK_PROJECT["pyproject.toml"]
         assert files["srv/uv.lock"] == (project / "uv.lock").read_bytes()
+
+    @pytest.mark.parametrize(
+        ("mode", "expected"),
+        [
+            ("private", {"acme-billing": True, "acme-geo": True}),
+            ("all", {"acme-billing": True, "acme-geo": True, "httpx": False, "fastmcp": False}),
+        ],
+    )
+    def test_the_manifest_says_which_packages_are_private_but_not_their_index(
+        self,
+        tmp_path: Path,
+        monkeypatch: pytest.MonkeyPatch,
+        mode: str,
+        expected: dict[str, bool],
+    ) -> None:
+        project = write(tmp_path / "srv", UV_LOCK_PROJECT)
+        without_windows_only = LOCKED.split('[[packages]]\nname = "pywin32"')[0]
+
+        files = deploy(project, mode, FakeUv(export=without_windows_only), monkeypatch=monkeypatch)
+
+        assert {w["name"]: w["private"] for w in manifest(files)["wheels"]} == expected
+        assert ACME not in files["srv/vendor/wheels/manifest.json"].decode()
 
     def test_requirements_index_options_are_stripped_from_the_packed_copy(
         self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch

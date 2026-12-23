@@ -490,6 +490,7 @@ class BundledWheel:
     size: int
     path: Path
     source: str  # where it came from, for the deploy output
+    private: bool  # from an index other than public PyPI
 
 
 @dataclass
@@ -512,7 +513,13 @@ class BundlePlan:
             "mode": self.mode,
             "target": self.target.manifest(),
             "wheels": [
-                {"name": w.name, "version": w.version, "file": w.file, "sha256": w.sha256}
+                {
+                    "name": w.name,
+                    "version": w.version,
+                    "file": w.file,
+                    "sha256": w.sha256,
+                    "private": w.private,
+                }
                 for w in sorted(self.wheels, key=lambda w: w.name)
             ],
         }
@@ -614,6 +621,7 @@ def plan_bundle(
             size=dest.stat().st_size,
             path=dest,
             source=_source_label(package, url, indexes),
+            private=not package.from_pypi,
         )
 
     with ThreadPoolExecutor(max_workers=_DOWNLOAD_WORKERS) as pool:
