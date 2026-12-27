@@ -51,6 +51,7 @@ from arcade_mcp_server.context import Context, get_current_model_context, set_cu
 from arcade_mcp_server.convert import convert_content_to_structured_content, convert_to_mcp_content
 from arcade_mcp_server.exceptions import (
     IncompleteAuthContextError,
+    MissingPromptArgumentError,
     NotFoundError,
     ToolRuntimeError,
 )
@@ -2324,7 +2325,7 @@ class MCPServer:
             return JSONRPCError(
                 id=message.id,
                 error={
-                    "code": -32002,
+                    "code": INVALID_PARAMS,
                     "message": (
                         f"✗ Prompt not found: {message.params.name}\n\n"
                         f"  The requested prompt does not exist.\n\n"
@@ -2333,6 +2334,20 @@ class MCPServer:
                         f"  2. List available prompts with prompts/list\n"
                         f"  3. Verify the prompt provider is loaded\n\n"
                         f"  Prompt names are case-sensitive."
+                    ),
+                },
+            )
+        except MissingPromptArgumentError as e:
+            return JSONRPCError(
+                id=message.id,
+                error={
+                    "code": INVALID_PARAMS,
+                    "message": (
+                        f"✗ Invalid arguments for prompt: {message.params.name}\n\n"
+                        f"  {e}.\n\n"
+                        "  To fix:\n"
+                        "  1. Check required arguments with prompts/list\n"
+                        "  2. Retry prompts/get with the required arguments"
                     ),
                 },
             )

@@ -31,6 +31,7 @@ __all__ = [
     "MCPContextError",
     "MCPError",
     "MCPRuntimeError",
+    "MissingPromptArgumentError",
     "NetworkTransportError",
     "NotFoundError",
     "PromptError",
@@ -106,6 +107,13 @@ class AuthorizationError(MCPContextError):
 
 class PromptError(MCPContextError):
     """Error in prompt management."""
+
+
+class MissingPromptArgumentError(PromptError):
+    """A required argument declared by a prompt was not provided."""
+
+    def __init__(self, argument_name: str) -> None:
+        super().__init__(f"Required argument '{argument_name}' not provided")
 
 
 class ResourceError(MCPContextError):

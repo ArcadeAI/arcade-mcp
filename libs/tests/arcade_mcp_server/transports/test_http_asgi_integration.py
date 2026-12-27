@@ -27,6 +27,7 @@ import httpx
 import pytest
 from arcade_mcp_server.server import MCPServer
 from arcade_mcp_server.transports.http_session_manager import HTTPSessionManager
+from arcade_mcp_server.types import Prompt, PromptArgument, PromptMessage
 from starlette.applications import Starlette
 from starlette.routing import Mount
 from starlette.types import Receive, Scope, Send
@@ -623,3 +624,91 @@ class TestSSEInsufficientScopeShortCircuit:
         # In SSE mode a successful response is delivered as an event stream.
         assert list_resp.status_code == 200
         assert "text/event-stream" in list_resp.headers.get("Content-Type", "")
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("protocol_version", ["2025-11-25", "2026-07-28"])
+@pytest.mark.parametrize(
+    ("name", "arguments", "expected_code", "expected_message"),
+    [
+        ("greeting", {}, -32602, "Required argument 'name' not provided"),
+        ("unknown", {}, -32602, "Prompt not found: unknown"),
+        ("broken", {}, -32603, "Failed to get prompt"),
+    ],
+)
+async def test_prompt_errors_have_actionable_protocol_codes(
+    mcp_server: MCPServer,
+    protocol_version: str,
+    name: str,
+    arguments: dict[str, str],
+    expected_code: int,
+    expected_message: str,
+) -> None:
+    """A caller can distinguish invalid prompt parameters from server failures."""
+    await mcp_server.prompts.add_prompt(
+        Prompt(name="greeting", arguments=[PromptArgument(name="name", required=True)]),
+        handler=lambda args: [
+            PromptMessage(role="user", content={"type": "text", "text": f"Hello {args['name']}"}),
+        ],
+    )
+
+    def broken_handler(_: dict[str, str]) -> list[PromptMessage]:
+        raise RuntimeError("internal implementation detail")
+
+    await mcp_server.prompts.add_prompt(Prompt(name="broken"), handler=broken_handler)
+
+    async with _http_client(mcp_server) as client:
+        headers = {
+            "Accept": "application/json, text/event-stream",
+            "MCP-Protocol-Version": protocol_version,
+        }
+        meta = {}
+        if protocol_version == "2025-11-25":
+            _, session_id = await _initialize(client, protocol_version)
+            headers["Mcp-Session-Id"] = session_id
+            initialized = await client.post(
+                "/mcp/",
+                headers=headers,
+                json={"jsonrpc": "2.0", "method": "notifications/initialized"},
+            )
+            assert initialized.status_code == 202
+        else:
+            meta = {
+                "_meta": {
+                    "io.modelcontextprotocol/protocolVersion": protocol_version,
+                    "io.modelcontextprotocol/clientCapabilities": {},
+                    "io.modelcontextprotocol/clientInfo": {"name": "prompt-test", "version": "1"},
+                }
+            }
+
+        response = await client.post(
+            "/mcp/",
+            headers=headers,
+            json={
+                "jsonrpc": "2.0",
+                "id": 2,
+                "method": "prompts/get",
+                "params": {"name": name, "arguments": arguments, **meta},
+            },
+        )
+        body = response.json()
+        assert body["id"] == 2
+        assert body["error"]["code"] == expected_code
+        assert expected_message in body["error"]["message"]
+        assert "internal implementation detail" not in body["error"]["message"]
+        if expected_code == -32602:
+            assert "prompts/list" in body["error"]["message"]
+
+        valid = await client.post(
+            "/mcp/",
+            headers=headers,
+            json={
+                "jsonrpc": "2.0",
+                "id": 3,
+                "method": "prompts/get",
+                "params": {"name": "greeting", "arguments": {"name": "Alice"}, **meta},
+            },
+        )
+        assert valid.json()["result"]["messages"] == [
+            {"role": "user", "content": {"type": "text", "text": "Hello Alice"}}
+        ]

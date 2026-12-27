@@ -10,7 +10,7 @@ import inspect
 import logging
 from typing import TYPE_CHECKING, Callable, Union
 
-from arcade_mcp_server.exceptions import NotFoundError, PromptError
+from arcade_mcp_server.exceptions import MissingPromptArgumentError, NotFoundError, PromptError
 from arcade_mcp_server.managers.base import ComponentManager
 from arcade_mcp_server.types import GetPromptResult, Prompt, PromptMessage
 
@@ -86,7 +86,7 @@ class PromptHandler:
         if self.prompt.arguments:
             for arg in self.prompt.arguments:
                 if arg.required and arg.name not in args:
-                    raise PromptError(f"Required argument '{arg.name}' not provided")
+                    raise MissingPromptArgumentError(arg.name)
 
         if self._accepts_context:
             if context is None:
