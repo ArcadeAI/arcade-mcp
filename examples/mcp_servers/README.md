@@ -32,6 +32,7 @@ uv run python src/<name>/server.py http    # HTTP+SSE transport
 | [`local_filesystem/`](local_filesystem/) | A toolkit that reads and writes real local filesystem state |
 | [`telemetry_passback/`](telemetry_passback/) | Emitting OpenTelemetry spans from a tool body |
 | [`server_with_evaluations/`](server_with_evaluations/) | Tool catalog shipped alongside an `arcade_evals` test suite |
+| [`agentcoffeebreak/`](agentcoffeebreak/) | Wake-up timers and change watches for AI agents via the AgentCoffeeBreak production API |
 
 For resources and MCP Apps, start with `tools_with_mcp_apps/`. Its resource
 declarations work through both native MCP and the Arcade worker endpoints used
