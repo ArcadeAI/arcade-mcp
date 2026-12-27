@@ -31,6 +31,29 @@ BASE_URL = "https://agentcoffeebreak.com"
 TIMEOUT = httpx.Timeout(30.0)
 
 
+# Response headers whose terms a caller needs even when the call fails:
+# the x402 v2 challenge can arrive in the PAYMENT-REQUIRED header instead
+# of (or in addition to) the body, and a 429 announces its wait in
+# Retry-After. Dropping them would hand the caller a 402/429 without the
+# terms the service sent, so _request forwards them on error responses.
+_FORWARDED_RESPONSE_HEADERS = ("payment-required", "retry-after")
+
+
+def _forwarded_headers(response: httpx.Response) -> dict[str, str]:
+    """Pick the challenge/retry headers off an error response.
+
+    httpx header lookup is case-insensitive, so PAYMENT-REQUIRED,
+    Payment-Required and payment-required all match; the forwarded
+    names are normalised to lower case.
+    """
+    forwarded: dict[str, str] = {}
+    for name in _FORWARDED_RESPONSE_HEADERS:
+        value = response.headers.get(name)
+        if value is not None:
+            forwarded[name] = value
+    return forwarded
+
+
 def _headers(client_id: str, client_secret: str | None) -> dict[str, str]:
     headers = {"x-client-id": client_id, "User-Agent": "agentcoffeebreak-mcp-server"}
     if client_secret:
@@ -49,7 +72,11 @@ async def _request(
 
     On an HTTP error status the service's own JSON body is returned under
     ``service_response`` together with ``http_status``, so payment challenges
-    (402) and validation errors reach the caller unaltered.
+    (402) and validation errors reach the caller unaltered. Headers that
+    carry terms of their own — ``PAYMENT-REQUIRED`` (the header form of the
+    x402 v2 challenge) and ``Retry-After`` — are forwarded under
+    ``response_headers`` when present, so a caller never receives a 402 or
+    429 without the conditions the service sent.
     """
     async with httpx.AsyncClient(timeout=TIMEOUT) as client:
         response = await client.request(
@@ -64,7 +91,11 @@ async def _request(
         body = {"raw": response.text}
     if response.is_success:
         return body
-    return {"http_status": response.status_code, "service_response": body}
+    result: dict = {"http_status": response.status_code, "service_response": body}
+    forwarded = _forwarded_headers(response)
+    if forwarded:
+        result["response_headers"] = forwarded
+    return result
 
 
 @app.tool
