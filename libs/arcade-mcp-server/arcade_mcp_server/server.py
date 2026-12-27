@@ -2242,16 +2242,24 @@ class MCPServer:
                 result=ReadResourceResult(contents=allowed_contents),
             )
         except NotFoundError:
+            # SEP-2164 uses Invalid Params for missing resources in 2026-07-28.
+            # Keep the legacy resource-not-found code for older sessions.
+            code = (
+                INVALID_PARAMS
+                if session is not None and session.negotiated_version == STATELESS_PROTOCOL_VERSION
+                else -32002
+            )
             return JSONRPCError(
                 id=message.id,
                 error={
-                    "code": -32002,
+                    "code": code,
+                    "data": {"uri": message.params.uri},
                     "message": (
                         f"✗ Resource not found: {message.params.uri}\n\n"
                         f"  The requested resource does not exist.\n\n"
                         f"  To fix:\n"
                         f"  1. Check the resource URI is correct\n"
-                        f"  2. List available resources with resources/list\n"
+                        f"  2. List available resources with resources/list and templates with resources/templates/list\n"
                         f"  3. Verify the resource provider is loaded\n\n"
                         f"  Resource URIs are case-sensitive."
                     ),
