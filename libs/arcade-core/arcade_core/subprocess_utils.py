@@ -5,6 +5,7 @@ from __future__ import annotations
 import contextlib
 import os
 import signal
+import site
 import subprocess
 import sys
 from typing import Any
@@ -17,7 +18,7 @@ def build_isolated_python_command(executable: str, code: str) -> list[str]:
     ``sys.path``, and ``PYTHONPATH`` can come from a project's ``.env`` file, so
     either would let the files in an untrusted folder replace Arcade's modules.
     Isolated mode (``-I``) ignores both. It also ignores the user site directory,
-    so the directory Arcade is installed in is added back explicitly.
+    so that directory and the one Arcade is installed in are added back explicitly.
 
     Args:
         executable: Path of the Python interpreter to run.
@@ -26,8 +27,10 @@ def build_isolated_python_command(executable: str, code: str) -> list[str]:
     Returns:
         The command as an argument list for ``subprocess``.
     """
-    install_dir = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
-    return [executable, "-I", "-c", f"import sys; sys.path.append({install_dir!r}); {code}"]
+    package_dirs = [os.path.dirname(os.path.dirname(os.path.abspath(__file__)))]
+    if site.ENABLE_USER_SITE and site.USER_SITE:
+        package_dirs.append(site.USER_SITE)
+    return [executable, "-I", "-c", f"import sys; sys.path.extend({package_dirs!r}); {code}"]
 
 
 def get_windows_no_window_creationflags(*, new_process_group: bool = False) -> int:

@@ -147,3 +147,16 @@ def test_isolated_python_command_ignores_planted_modules(tmp_path: Path) -> None
 
     assert "planted" not in result.stdout
     assert not result.stdout.startswith(str(tmp_path))
+
+
+def test_isolated_python_command_keeps_user_site_packages(tmp_path: Path) -> None:
+    (tmp_path / "user_site_dependency.py").write_text("print('found')")
+
+    with (
+        patch("arcade_core.subprocess_utils.site.ENABLE_USER_SITE", True),
+        patch("arcade_core.subprocess_utils.site.USER_SITE", str(tmp_path)),
+    ):
+        command = build_isolated_python_command(sys.executable, "import user_site_dependency")
+
+    result = subprocess.run(command, capture_output=True, text=True, check=True)
+    assert result.stdout.strip() == "found"
