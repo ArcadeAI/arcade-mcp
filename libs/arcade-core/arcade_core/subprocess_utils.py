@@ -1,12 +1,33 @@
-"""Shared Windows subprocess helpers used across Arcade libraries."""
+"""Shared subprocess helpers used across Arcade libraries."""
 
 from __future__ import annotations
 
 import contextlib
+import os
 import signal
 import subprocess
 import sys
 from typing import Any
+
+
+def build_isolated_python_command(executable: str, code: str) -> list[str]:
+    """Build a command that runs ``code`` without importing from the working directory.
+
+    ``python -c`` and ``python -m`` put the working directory first on
+    ``sys.path``, and ``PYTHONPATH`` can come from a project's ``.env`` file, so
+    either would let the files in an untrusted folder replace Arcade's modules.
+    Isolated mode (``-I``) ignores both. It also ignores the user site directory,
+    so the directory Arcade is installed in is added back explicitly.
+
+    Args:
+        executable: Path of the Python interpreter to run.
+        code: Python source to execute.
+
+    Returns:
+        The command as an argument list for ``subprocess``.
+    """
+    install_dir = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
+    return [executable, "-I", "-c", f"import sys; sys.path.append({install_dir!r}); {code}"]
 
 
 def get_windows_no_window_creationflags(*, new_process_group: bool = False) -> int:

@@ -6,6 +6,7 @@ import sys
 from pathlib import Path
 
 from arcade_core.subprocess_utils import (
+    build_isolated_python_command,
     build_windows_hidden_startupinfo,
     get_windows_no_window_creationflags,
 )
@@ -79,7 +80,9 @@ class UsageService:
 
         cmd_executable = _resolve_background_python_executable()
 
-        cmd = [cmd_executable, "-m", "arcade_core.usage"]
+        cmd = build_isolated_python_command(
+            cmd_executable, "from arcade_core.usage.__main__ import main; main()"
+        )
 
         # Pass data via environment variable (works on all platforms)
         env = os.environ.copy()

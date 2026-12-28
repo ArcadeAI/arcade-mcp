@@ -19,6 +19,7 @@ from urllib.request import urlopen
 
 from arcade_core.constants import ARCADE_CONFIG_PATH
 from arcade_core.subprocess_utils import (
+    build_isolated_python_command,
     build_windows_hidden_startupinfo,
     get_windows_no_window_creationflags,
 )
@@ -82,11 +83,9 @@ def fork_background_check() -> None:
     cache = read_update_cache(UPDATE_CACHE_PATH)
     if not should_check_for_update(cache):
         return
-    cmd = [
-        sys.executable,
-        "-c",
-        "from arcade_cli.update import _background_check; _background_check()",
-    ]
+    cmd = build_isolated_python_command(
+        sys.executable, "from arcade_cli.update import _background_check; _background_check()"
+    )
     with contextlib.suppress(Exception):
         if sys.platform == "win32":
             subprocess.Popen(
