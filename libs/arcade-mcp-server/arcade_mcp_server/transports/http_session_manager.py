@@ -529,11 +529,19 @@ class HTTPSessionManager:
         origin_error = _validate_origin(request, allowed_origins)
         if origin_error is None:
             return False
+        origin = request.headers.get("origin", "")
+        if origin == "null":
+            # Local files and sandboxed iframes send "null", so any website can send it too.
+            advice = (
+                "Do not add 'null' to %s: any website can send it. If the request came from a "
+                "page of yours, serve that page over http(s) and add its origin instead."
+            )
+        else:
+            advice = "If it came from a web page of yours, add its origin to %s."
         logger.warning(
-            "Rejected a request to %s with Origin %r. If it came from a web page of yours, "
-            "add its origin to %s.",
+            "Rejected a request to %s with Origin %r. " + advice,
             request.url.path,
-            request.headers.get("origin", "")[:255],
+            origin[:255],
             ALLOWED_ORIGINS_SETTING,
         )
         await origin_error(scope, receive, send)

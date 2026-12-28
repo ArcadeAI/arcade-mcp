@@ -657,6 +657,9 @@ class TestWorkerRoutes:
         assert resp.json()["error"]["message"] == "Forbidden: Origin not allowed"
         assert f"Origin {origin!r}" in caplog.text
         assert "MCP_TRANSPORT_ALLOWED_ORIGINS" in caplog.text
+        # Any website can send "null" from a sandboxed iframe, so never suggest allowing it.
+        assert ("add its origin to MCP_TRANSPORT" in caplog.text) is (origin != "null")
+        assert ("Do not add 'null'" in caplog.text) is (origin == "null")
 
     def test_auth_disabled_configured_origin_is_accepted(self, tool_catalog) -> None:
         settings = self._settings(auth_disabled=True)
