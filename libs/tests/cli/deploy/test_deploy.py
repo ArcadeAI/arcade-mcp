@@ -431,6 +431,36 @@ def test_an_unreadable_dotenv_the_server_never_loads_does_not_stop_the_deploy(
     assert verify_server_and_get_metadata(str(entrypoint))[0] == "simpleserver"
 
 
+def test_a_monorepo_server_that_loads_the_root_dotenv_validates(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.delenv("ARCADE_WORKER_SECRET", raising=False)
+    entrypoint = Path(_server_that_loads_dotenv_over_the_environment(tmp_path / "server", ""))
+    (tmp_path / "server" / "pyproject.toml").write_text("[project]\n", encoding="utf-8")
+    (tmp_path / "server" / ".env").unlink()
+    (tmp_path / ".env").write_text(
+        "ARCADE_WORKER_SECRET=the-worker-secret-at-the-repository-root\n", encoding="utf-8"
+    )
+    source = entrypoint.read_text(encoding="utf-8")
+    entrypoint.write_text(
+        source.replace('Path(__file__).parent / ".env", ', ""), encoding="utf-8"
+    )
+
+    assert verify_server_and_get_metadata(str(entrypoint))[0] == "overrides"
+
+
+def test_a_server_that_loads_a_blank_worker_secret_is_explained_without_waiting(
+    tmp_path: Path,
+) -> None:
+    entrypoint = _server_that_loads_dotenv_over_the_environment(tmp_path, "ARCADE_WORKER_SECRET=\n")
+    started = time.monotonic()
+
+    with pytest.raises(ValueError, match=r"exited before .* sets a blank ARCADE_WORKER_SECRET"):
+        verify_server_and_get_metadata(entrypoint)
+
+    assert time.monotonic() - started < 25
+
+
 def test_a_server_that_swaps_in_an_unknown_worker_secret_is_explained(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
@@ -447,13 +477,36 @@ def test_a_server_that_swaps_in_an_unknown_worker_secret_is_explained(
         verify_server_and_get_metadata(str(entrypoint))
 
 
+_LISTENS_ON_EVERY_INTERFACE = """import os, socket, time
+
+server = socket.socket()
+server.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEPORT, 1)
+server.bind(("0.0.0.0", int(os.environ["ARCADE_SERVER_PORT"])))
+server.listen()
+time.sleep(60)
+"""
+
+
+@pytest.mark.parametrize(
+    "server_source",
+    [
+        pytest.param("import time\n\ntime.sleep(60)\n", id="server-not-listening"),
+        pytest.param(
+            _LISTENS_ON_EVERY_INTERFACE,
+            id="server-on-every-interface",
+            marks=pytest.mark.skipif(
+                not hasattr(socket, "SO_REUSEPORT"), reason="needs SO_REUSEPORT"
+            ),
+        ),
+    ],
+)
 def test_another_program_on_the_port_never_gets_a_token_for_the_projects_secret(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, server_source: str
 ) -> None:
     project_secret = "the-worker-secret-this-project-deploys-with"  # noqa: S105
     monkeypatch.setenv("ARCADE_WORKER_SECRET", project_secret)
     entrypoint = tmp_path / "server.py"
-    entrypoint.write_text("import time\n\ntime.sleep(60)\n", encoding="utf-8")
+    entrypoint.write_text(server_source, encoding="utf-8")
     tokens: list[str] = []
 
     class Impostor(BaseHTTPRequestHandler):
@@ -474,7 +527,13 @@ def test_another_program_on_the_port_never_gets_a_token_for_the_projects_secret(
         def log_message(self, *_: object) -> None:
             pass
 
-    with ThreadingHTTPServer(("127.0.0.1", 0), Impostor) as impostor:
+    class ImpostorServer(ThreadingHTTPServer):
+        def server_bind(self) -> None:
+            if hasattr(socket, "SO_REUSEPORT"):
+                self.socket.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEPORT, 1)
+            super().server_bind()
+
+    with ImpostorServer(("127.0.0.1", 0), Impostor) as impostor:
         threading.Thread(target=impostor.serve_forever, daemon=True).start()
         monkeypatch.setattr("arcade_cli.deploy.random.randint", lambda *_: impostor.server_port)
         with pytest.raises(ValueError, match=r"another program .* Run the deploy again"):
@@ -484,6 +543,36 @@ def test_another_program_on_the_port_never_gets_a_token_for_the_projects_secret(
     assert len(tokens) == 1
     with pytest.raises(jwt.InvalidSignatureError):
         jwt.decode(tokens[0], project_secret, algorithms=["HS256"], audience="worker")
+
+
+def test_a_proxy_in_the_environment_sees_no_validation_request(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    requests: list[str] = []
+
+    class Proxy(BaseHTTPRequestHandler):
+        def do_GET(self) -> None:
+            requests.append(self.path)
+            self.send_error(502)
+
+        do_POST = do_GET
+
+        def log_message(self, *_: object) -> None:
+            pass
+
+    entrypoint = _server_that_loads_dotenv_over_the_environment(
+        tmp_path, "ARCADE_WORKER_SECRET=the-worker-secret-in-the-projects-dotenv\n"
+    )
+    with ThreadingHTTPServer(("127.0.0.1", 0), Proxy) as proxy:
+        threading.Thread(target=proxy.serve_forever, daemon=True).start()
+        for name in ("NO_PROXY", "no_proxy", "ALL_PROXY", "all_proxy"):
+            monkeypatch.delenv(name, raising=False)
+        for name in ("HTTP_PROXY", "http_proxy"):
+            monkeypatch.setenv(name, f"http://127.0.0.1:{proxy.server_port}")
+        assert verify_server_and_get_metadata(entrypoint)[0] == "overrides"
+        proxy.shutdown()
+
+    assert requests == []
 
 
 def test_a_server_in_reload_mode_is_stopped_with_the_process_it_started(tmp_path: Path) -> None:

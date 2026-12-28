@@ -39,7 +39,7 @@ from arcade_cli.context import (
 )
 from arcade_cli.deploy_config import RUNNER_SETTINGS_PATH
 from arcade_cli.secret import load_env_file
-from arcade_cli.start_command import owned_listeners, stop_process_tree
+from arcade_cli.start_command import answers_on_loopback, stop_process_tree
 from arcade_cli.utils import (
     exit_if_strong_authentication_required,
     get_auth_headers,
@@ -773,15 +773,16 @@ def wait_for_health(
         debug: Whether debug mode is active (affects the hint in the error message)
 
     Raises:
-        ValueError: If the server doesn't become healthy within timeout
+        ValueError: If the server exits or doesn't become healthy within timeout
     """
     health_url = f"{base_url}/worker/health"
     start_time = time.time()
     is_healthy = False
+    failure = f"Server failed to become healthy within {timeout} seconds."
 
     while time.time() - start_time < timeout:
         try:
-            response = httpx.get(health_url, timeout=2.0)
+            response = httpx.get(health_url, timeout=2.0, trust_env=False)
             if response.status_code == 200:
                 is_healthy = True
                 break
@@ -789,6 +790,9 @@ def wait_for_health(
             pass
         except Exception:
             console.print("  Health check failed. Trying again...", style="dim")
+        if process.poll() is not None:
+            failure = "Server process exited before it became healthy."
+            break
         time.sleep(0.5)
 
     if not is_healthy:
@@ -797,15 +801,9 @@ def wait_for_health(
         # stdout/stderr are DEVNULL (non-debug) or inherited (debug), so there is
         # no output to show — build a context-appropriate message.
         if debug:
-            error_msg = (
-                f"Server failed to become healthy within {timeout} seconds. "
-                "Check the server output above for details."
-            )
+            error_msg = f"{failure} Check the server output above for details."
         else:
-            error_msg = (
-                f"Server failed to become healthy within {timeout} seconds. "
-                "Re-run with --debug to see server startup logs."
-            )
+            error_msg = f"{failure} Re-run with --debug to see server startup logs."
         raise ValueError(error_msg)
 
     console.print("✓ Server is healthy", style="green")
@@ -844,7 +842,11 @@ def get_server_info(base_url: str) -> tuple[str, str]:
 
     try:
         mcp_response = httpx.post(
-            mcp_url, json=initialize_request.model_dump(), headers=headers, timeout=10.0
+            mcp_url,
+            json=initialize_request.model_dump(),
+            headers=headers,
+            timeout=10.0,
+            trust_env=False,
         )
         mcp_response.raise_for_status()
         mcp_data = mcp_response.json()
@@ -874,24 +876,42 @@ def _worker_auth_headers(worker_secret: str) -> dict[str, str]:
     return {"Authorization": f"Bearer {token}"}
 
 
+def _dotenv_worker_secrets(entrypoint: str) -> list[tuple[Path, str]]:
+    """
+    ``ARCADE_WORKER_SECRET`` in each .env from the entrypoint's directory up, nearest first.
+
+    The search goes above the project's pyproject.toml, as python-dotenv's own does: in a
+    monorepo the server may load the .env at the repository's root.
+    """
+    found: list[tuple[Path, str]] = []
+    for directory in Path(entrypoint).resolve().parents:
+        env_path = directory / ".env"
+        try:
+            values = dotenv_values(env_path) if env_path.is_file() else {}
+        except (OSError, UnicodeDecodeError):
+            continue
+        secret = values.get("ARCADE_WORKER_SECRET")
+        if secret is not None:
+            found.append((env_path, secret))
+    return found
+
+
 def _project_worker_secrets(entrypoint: str, process: subprocess.Popen, port: int) -> list[str]:
     """
     The secrets the project's own code may have put in place of the one it was started with.
 
     A token signed with one of these works on every server that shares it, so this raises
-    ``ValueError`` unless ``process`` is what listens on ``port``.
+    ``ValueError`` unless ``process`` is what answers on ``port``.
     """
-    if not {("127.0.0.1", port), ("0.0.0.0", port)} & set(owned_listeners(process.pid)):  # noqa: S104
+    if not answers_on_loopback(process.pid, port):
         raise ValueError(
             f"another program on this computer is using port {port}, which was picked at random "
             "for this check. Run the deploy again."
         )
-    env_path = find_env_file(start_dir=Path(entrypoint).resolve().parent)
-    try:
-        from_file = dotenv_values(env_path) if env_path else {}
-    except (OSError, UnicodeDecodeError):
-        from_file = {}
-    candidates = (values.get("ARCADE_WORKER_SECRET") for values in (os.environ, from_file))
+    candidates = [
+        os.environ.get("ARCADE_WORKER_SECRET"),
+        *(secret for _, secret in _dotenv_worker_secrets(entrypoint)),
+    ]
     return list(dict.fromkeys(secret for secret in candidates if secret))
 
 
@@ -907,7 +927,11 @@ def _fetch_worker_tools(
     """
     tools_url = f"{base_url}/worker/tools"
 
-    response = httpx.get(tools_url, timeout=10.0)
+    def get_tools(headers: dict[str, str] | None = None) -> httpx.Response:
+        # Go straight to the server: a proxy from the environment would see the token.
+        return httpx.get(tools_url, headers=headers, timeout=10.0, trust_env=False)
+
+    response = get_tools()
     if response.status_code == 200:
         console.print(
             "[!] The server's own code turned worker auth off. While it was being validated, "
@@ -921,13 +945,11 @@ def _fetch_worker_tools(
         return tools
 
     if response.status_code in (401, 403):
-        headers = _worker_auth_headers(worker_secret)
-        response = httpx.get(tools_url, headers=headers, timeout=10.0)
+        response = get_tools(_worker_auth_headers(worker_secret))
 
     if response.status_code in (401, 403):
         for secret in project_secrets():
-            headers = _worker_auth_headers(secret)
-            response = httpx.get(tools_url, headers=headers, timeout=10.0)
+            response = get_tools(_worker_auth_headers(secret))
             if response.status_code not in (401, 403):
                 break
 
@@ -1033,7 +1055,19 @@ def verify_server_and_get_metadata(
     base_url = f"http://127.0.0.1:{port}"
 
     try:
-        wait_for_health(base_url, process, debug=debug)
+        try:
+            wait_for_health(base_url, process, debug=debug)
+        except ValueError as e:
+            blank = next(
+                (p for p, secret in _dotenv_worker_secrets(entrypoint) if not secret), None
+            )
+            if blank is None:
+                raise
+            raise ValueError(
+                f"{e} {blank} sets a blank ARCADE_WORKER_SECRET. If the server loads that file "
+                "over its environment, for example with load_dotenv(override=True), it can't "
+                "start. Remove that line, or use load_dotenv(override=False)."
+            ) from e
 
         server_name, server_version = get_server_info(base_url)
 
