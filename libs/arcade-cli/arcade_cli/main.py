@@ -23,7 +23,11 @@ from arcade_cli.authn import (
     save_credentials_from_whoami,
 )
 from arcade_cli.console import console
-from arcade_cli.context import kind_for_urls, try_resolve_active_context
+from arcade_cli.context import (
+    active_dashboard_path,
+    kind_for_urls,
+    try_resolve_active_context,
+)
 from arcade_cli.contexts_cmd import app as context_app
 from arcade_cli.evals_runner import run_capture, run_evaluations
 from arcade_cli.org import app as org_app
@@ -1276,16 +1280,6 @@ def upgrade(
     update(debug=debug)
 
 
-def _active_dashboard_path() -> str:
-    """Dashboard path for the active org and project, or "" when none is selected."""
-    from arcade_core.config_model import Config
-
-    context = Config.load_from_file().context
-    if not context:
-        return ""
-    return f"/orgs/{context.org_id}/projects/{context.project_id}"
-
-
 @cli.command(help="Open the Arcade Dashboard in a web browser", rich_help_panel="User")
 def dashboard(
     host: Optional[str] = typer.Option(
@@ -1339,7 +1333,7 @@ def dashboard(
                 context_dashboard = active.dashboard_url
                 context_engine = active.engine_url
                 if not active.is_ci:
-                    org_project_path = _active_dashboard_path()
+                    org_project_path = active_dashboard_path()
 
         if context_dashboard and not context_engine:
             # A discovery document names a coordinator and may name a dashboard

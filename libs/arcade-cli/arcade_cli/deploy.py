@@ -9,9 +9,9 @@ import sys
 import tarfile
 import time
 from collections import deque
-from collections.abc import Mapping
+from collections.abc import Iterable, Mapping
 from pathlib import Path
-from typing import Any, cast
+from typing import Any, TypedDict, cast
 
 import httpx
 from arcade_core.subprocess_utils import (
@@ -38,6 +38,7 @@ from arcade_cli.context import (
     resolve_active_context,
 )
 from arcade_cli.deploy_config import RUNNER_SETTINGS_PATH
+from arcade_cli.deploy_outcome import print_failure_reason, print_sign_in_needed
 from arcade_cli.secret import load_env_file
 from arcade_cli.utils import (
     exit_if_strong_authentication_required,
@@ -211,11 +212,22 @@ def deployment_runners(engine_url: str) -> list[DeploymentsRunner]:
 # Deployment Status Functions
 
 
+class DeploymentStatus(TypedDict):
+    """What the Engine reports about a deployment."""
+
+    # "pending", "updating", "unknown", "running", "failed" or "degraded".
+    status: str
+    # Why the release failed or is degraded; empty from an Engine that doesn't say.
+    error: str
+    # Whether a running server lists no tools until someone signs in to it.
+    authorization_required: bool
+
+
 def _update_rollout_left_pending(status: str) -> bool:
     return status in {"updating", "failed", "degraded"}
 
 
-def _get_deployment_status(engine_url: str, server_name: str) -> str:
+def _get_deployment_status(engine_url: str, server_name: str) -> DeploymentStatus:
     """
     Get the status of a deployment.
 
@@ -224,29 +236,32 @@ def _get_deployment_status(engine_url: str, server_name: str) -> str:
         server_name: The name of the server to get the status of
 
     Returns:
-        The status of the deployment.
-        Possible values are: "pending", "updating", "unknown", "running", "failed".
+        The status of the deployment. An older Engine may omit any field but ``status``.
     """
     url = get_org_scoped_url(engine_url, f"/deployments/{server_name}/status")
     client = httpx.Client(headers=get_auth_headers(), timeout=DEPLOY_TIMEOUT_SECONDS)
     response = client.get(url)
     response.raise_for_status()
-    status = cast(str, response.json().get("status", "unknown"))
-    return status
+    body = response.json()
+    error = body.get("error")
+    return DeploymentStatus(
+        status=cast(str, body.get("status", "unknown")),
+        error=error if isinstance(error, str) else "",
+        authorization_required=body.get("authorization_required") is True,
+    )
 
 
 async def _poll_deployment_status(
     engine_url: str,
     server_name: str,
-    state: dict,
+    state: DeploymentStatus,
     debug: bool = False,
 ) -> None:
     """Poll deployment status until it's running or error."""
     while state["status"] in ["pending", "unknown", "updating"]:
         try:
-            status = _get_deployment_status(engine_url, server_name)
-            state["status"] = status
-            if status in ["running", "failed", "degraded"]:
+            state.update(_get_deployment_status(engine_url, server_name))
+            if state["status"] in ["running", "failed", "degraded"]:
                 break
         except Exception as e:
             if debug:
@@ -258,7 +273,7 @@ async def _stream_deployment_logs_to_deque(
     engine_url: str,
     server_name: str,
     log_deque: deque,
-    state: dict,
+    state: DeploymentStatus,
     debug: bool = False,
 ) -> None:
     """Stream deployment logs into a deque with retry logic."""
@@ -294,7 +309,7 @@ async def _monitor_deployment_with_logs(
     server_name: str,
     debug: bool = False,
     is_update: bool = False,
-) -> tuple[str, list[str]]:
+) -> tuple[DeploymentStatus, list[str]]:
     """
     Monitor deployment with live status and streaming logs display.
 
@@ -305,9 +320,9 @@ async def _monitor_deployment_with_logs(
         is_update: If True, wait for status to be 'updating' before streaming logs or 'failed' before exiting
 
     Returns:
-        Tuple of (final status, list of all logs collected)
+        Tuple of (final deployment status, list of all logs collected)
     """
-    state = {"status": "pending"}
+    state = DeploymentStatus(status="pending", error="", authorization_required=False)
     log_deque: deque[str] = deque(maxlen=1000)
 
     # Friendly messages that rotate while waiting for logs
@@ -395,7 +410,7 @@ async def _monitor_deployment_with_logs(
 
     all_logs = list(log_deque)
 
-    return state["status"], all_logs
+    return state, all_logs
 
 
 # Create Deployment Functions
@@ -1310,23 +1325,47 @@ def deploy_server_logic(
         raise ValueError(f"Deployment failed: {e}") from e
 
     # Step 8: Monitor deployment with live status and logs
-    watch_rollout(engine_url, server_name, debug, is_update)
+    project_secrets = secrets_to_upsert | required_secrets_from_validation
+    sent_secrets = [
+        *(deployment_secrets or {}).values(),
+        *(os.environ.get(name, "") for name in project_secrets),
+    ]
+    watch_rollout(engine_url, server_name, debug, is_update, secrets=sent_secrets)
 
 
-def watch_rollout(engine_url: str, server_name: str, debug: bool, is_update: bool) -> None:
-    """Show the rollout until it settles; raise unless the server ends up running."""
-    final_status, all_logs = asyncio.run(
+def watch_rollout(
+    engine_url: str,
+    server_name: str,
+    debug: bool,
+    is_update: bool,
+    *,
+    secrets: Iterable[str] = (),
+) -> None:
+    """Show the rollout until it settles; raise unless the server ends up running.
+
+    ``secrets`` are the secret values this deploy knows. A failed release's reason can quote
+    the server's output, so they are redacted from it.
+    """
+    outcome, all_logs = asyncio.run(
         _monitor_deployment_with_logs(engine_url, server_name, debug, is_update)
     )
+    final_status = outcome["status"]
+    reason = outcome["error"].strip()
 
     if final_status == "running":
         console.print("\n✓ Deployment successful! Server is running.", style="bold green")
+        if outcome["authorization_required"]:
+            print_sign_in_needed(engine_url, server_name)
     elif final_status == "degraded":
         console.print(
             "\n✗ Deployment degraded. The previous release is still serving.", style="bold red"
         )
+    elif reason:
+        console.print("\n✗ Deployment failed.", style="bold red")
     else:
         console.print("\n✗ Deployment failed. Check logs for details.", style="bold red")
+    if reason and final_status != "running":
+        print_failure_reason(outcome["error"], secrets)
 
     interactive = sys.stdin.isatty() and sys.stdout.isatty()
     if all_logs and interactive and Confirm.ask("\nView full deployment logs?", default=False):

@@ -177,7 +177,8 @@ def deploy_mcp_server(
     console.print(f"✓ Package created ({len(archive) * 3 / 4 / 1024:.1f} KB)", style="green")
 
     is_update = _send(engine_url, validated, archive, start, values, provider, debug)
-    watch_rollout(engine_url, validated.name, debug, is_update)
+    sent_secrets = [*values.secrets.values(), (values.oauth_client or {}).get("client_secret", "")]
+    watch_rollout(engine_url, validated.name, debug, is_update, secrets=sent_secrets)
     if values.oauth_client:
         _print_oauth_callback_url(engine_url, validated.name)
 

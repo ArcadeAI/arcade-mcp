@@ -7,6 +7,7 @@ import shutil
 import socket
 import sys
 import tarfile
+from collections.abc import Iterable
 from pathlib import Path
 from typing import Any
 
@@ -58,7 +59,7 @@ class FakeEngine:
         monkeypatch.setattr(
             deploy_mcp,
             "watch_rollout",
-            lambda url, name, debug, is_update: self.watched.append(name),
+            lambda url, name, debug, is_update, secrets: self._watch(name, secrets),
         )
         self.callback_url: str | None = None
         self.callback_lookups: list[str] = []
@@ -68,6 +69,10 @@ class FakeEngine:
             return self.callback_url
 
         monkeypatch.setattr(deploy_mcp, "fetch_oauth_callback_url", fetch_callback)
+
+    def _watch(self, name: str, secrets: Iterable[str]) -> None:
+        self.watched.append(name)
+        self.redacted = set(secrets)
 
     @property
     def uploaded(self) -> bool:
@@ -263,6 +268,7 @@ class TestOAuthCallbackUrl:
 
         [body] = engine.updated if exists else engine.created
         assert body["oauth_client"] == {"client_id": "abc", "client_secret": SECRET_VALUE}
+        assert SECRET_VALUE in engine.redacted
         assert engine.callback_lookups == ["fake-mcp"]
         output = capsys.readouterr().out
         assert "OAuth callback URL" in output
@@ -276,7 +282,7 @@ class TestOAuthCallbackUrl:
         monkeypatch.setenv("ENTRA_SECRET", SECRET_VALUE)
         order: list[str] = []
         monkeypatch.setattr(
-            deploy_mcp, "watch_rollout", lambda url, name, debug, is_update: order.append("rollout")
+            deploy_mcp, "watch_rollout", lambda *a, **k: order.append("rollout")
         )
         monkeypatch.setattr(
             deploy_mcp,
@@ -336,6 +342,7 @@ class TestSecretsMode:
         assert body["secrets"] == {"SNOWFLAKE_TOKEN": SECRET_VALUE, "EXTRA_TOKEN": "extra-value"}
         # A name declared as an environment value stays one.
         assert body["environment"] == {"REGION": "us-east"}
+        assert {SECRET_VALUE, "extra-value"} <= engine.redacted
 
     def test_all_refuses_a_reserved_name_in_env_file(
         self, tmp_path: Path, engine: FakeEngine
