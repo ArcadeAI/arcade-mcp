@@ -157,68 +157,6 @@ class TestHTTPSessionManagerStateful:
             assert len(manager._server_instances) == 1
 
     @pytest.mark.asyncio
-    async def test_existing_session_allowed_for_same_owner(self, mcp_server):
-        """A request from the user who opened the session reuses it."""
-        from arcade_mcp_server.resource_server.base import ResourceOwner
-
-        manager = HTTPSessionManager(server=mcp_server, stateless=False)
-
-        existing_transport = AsyncMock()
-        existing_session_id = "owned-session-123"
-        manager._server_instances[existing_session_id] = existing_transport
-        manager._session_owners[existing_session_id] = "user-alice"
-
-        scope = {
-            "type": "http",
-            "method": "POST",
-            "headers": [
-                (MCP_SESSION_ID_HEADER.lower().encode(), existing_session_id.encode()),
-                (b"accept", b"application/json, text/event-stream"),
-            ],
-            "resource_owner": ResourceOwner(user_id="user-alice"),
-        }
-        receive = AsyncMock()
-        send = AsyncMock()
-
-        async with manager.run():
-            await manager.handle_request(scope, receive, send)
-
-            existing_transport.handle_request.assert_called_once_with(scope, receive, send)
-
-    @pytest.mark.asyncio
-    async def test_existing_session_rejected_for_different_owner(self, mcp_server):
-        """A request from a different user can't reuse a session, even with its id."""
-        from arcade_mcp_server.resource_server.base import ResourceOwner
-
-        manager = HTTPSessionManager(server=mcp_server, stateless=False)
-
-        existing_transport = AsyncMock()
-        existing_session_id = "owned-session-456"
-        manager._server_instances[existing_session_id] = existing_transport
-        manager._session_owners[existing_session_id] = "user-alice"
-
-        scope = {
-            "type": "http",
-            "method": "POST",
-            "headers": [
-                (MCP_SESSION_ID_HEADER.lower().encode(), existing_session_id.encode()),
-                (b"accept", b"application/json, text/event-stream"),
-            ],
-            "resource_owner": ResourceOwner(user_id="user-bob"),
-        }
-        receive = AsyncMock()
-        send = AsyncMock()
-
-        async with manager.run():
-            await manager.handle_request(scope, receive, send)
-
-            # The session is not handed to the other user, and the session
-            # itself is left intact for its real owner.
-            existing_transport.handle_request.assert_not_called()
-            send.assert_called()
-            assert existing_session_id in manager._server_instances
-
-    @pytest.mark.asyncio
     async def test_invalid_session_id_error(self, mcp_server):
         """Test error response for invalid session ID."""
         manager = HTTPSessionManager(server=mcp_server, stateless=False)

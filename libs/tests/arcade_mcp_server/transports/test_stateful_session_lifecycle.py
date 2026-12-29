@@ -9,6 +9,7 @@ from typing import Any
 
 import anyio
 import pytest
+from arcade_mcp_server.resource_server.base import ResourceOwner
 from arcade_mcp_server.server import MCPServer
 from arcade_mcp_server.transports.http_session_manager import HTTPSessionManager
 from starlette.types import Message, Receive, Scope
@@ -49,6 +50,7 @@ async def send_request(
     method: str = "POST",
     payload: dict[str, Any] | None = None,
     session_id: str | None = None,
+    owner: ResourceOwner | None = None,
 ) -> Response:
     headers = [
         (b"content-type", b"application/json"),
@@ -65,6 +67,9 @@ async def send_request(
         "root_path": "",
         "headers": headers,
     }
+    if owner is not None:
+        # ResourceServerMiddleware puts the authenticated user here.
+        scope["resource_owner"] = owner
     body = json.dumps(payload).encode("utf-8") if payload is not None else b""
     sent = False
 
@@ -87,8 +92,8 @@ async def send_request(
     return Response(messages)
 
 
-async def initialize(manager: HTTPSessionManager) -> str:
-    response = await send_request(manager, payload=INITIALIZE)
+async def initialize(manager: HTTPSessionManager, owner: ResourceOwner | None = None) -> str:
+    response = await send_request(manager, payload=INITIALIZE, owner=owner)
     assert response.status == 200, response.body
     return response.headers["mcp-session-id"]
 
@@ -333,3 +338,53 @@ class TestSettingsWiring:
             assert manager.max_sessions == 7
             assert manager.session_timeout_seconds == 45
             assert manager.cleanup_interval_seconds == 3
+
+
+def make_owner(
+    user_id: str = "alice",
+    issuer: str = "https://auth.example.com",
+    client_id: str = "app",
+    scopes: frozenset[str] = frozenset(),
+) -> ResourceOwner:
+    return ResourceOwner(
+        user_id=user_id, client_id=client_id, granted_scopes=scopes, claims={"iss": issuer}
+    )
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("method", ["POST", "GET", "DELETE"])
+@pytest.mark.parametrize(
+    "intruder",
+    [
+        pytest.param(make_owner(user_id="bob"), id="other-user"),
+        pytest.param(make_owner(issuer="https://other.example.com"), id="same-sub-other-issuer"),
+        pytest.param(make_owner(client_id="other-app"), id="other-client"),
+        pytest.param(None, id="no-owner"),
+    ],
+)
+async def test_session_is_not_found_for_anyone_but_its_owner(
+    mcp_server: MCPServer, method: str, intruder: ResourceOwner | None
+) -> None:
+    manager = HTTPSessionManager(server=mcp_server, json_response=True)
+    async with manager.run():
+        session_id = await initialize(manager, owner=make_owner())
+        payload = PING if method == "POST" else None
+
+        response = await send_request(manager, method, payload, session_id, owner=intruder)
+        assert response.status == 404
+
+        # The owner's session survives the attempt.
+        response = await send_request(
+            manager, payload=PING, session_id=session_id, owner=make_owner()
+        )
+        assert response.status == 200
+
+
+@pytest.mark.asyncio
+async def test_session_owner_can_come_back_with_a_new_token(mcp_server: MCPServer) -> None:
+    manager = HTTPSessionManager(server=mcp_server, json_response=True)
+    async with manager.run():
+        session_id = await initialize(manager, owner=make_owner())
+        refreshed = make_owner(scopes=frozenset({"extra"}))
+        response = await send_request(manager, payload=PING, session_id=session_id, owner=refreshed)
+        assert response.status == 200
