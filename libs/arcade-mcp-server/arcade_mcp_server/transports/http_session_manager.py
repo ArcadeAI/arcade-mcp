@@ -396,6 +396,11 @@ class HTTPSessionManager:
         # A session with an open request (e.g. a GET stream) is never idle.
         self._last_activity: dict[str, float] = {}
         self._active_requests: dict[str, int] = {}
+        # The user who opened each session, by their token's user id (or None
+        # when the session was opened without front-door auth). A later request
+        # on the same session must come from the same user, so a leaked session
+        # id alone can't be used to ride someone else's session.
+        self._session_owners: dict[str, str | None] = {}
 
         # Task group will be set during lifespan
         self._task_group: Optional[anyio.abc.TaskGroup] = None
@@ -476,6 +481,16 @@ class HTTPSessionManager:
         self._server_instances.pop(session_id, None)
         self._last_activity.pop(session_id, None)
         self._active_requests.pop(session_id, None)
+        self._session_owners.pop(session_id, None)
+
+    @staticmethod
+    def _request_owner(scope: Scope) -> str | None:
+        """The user id a request is authenticated as, or None when it carries
+        no resource owner. The ResourceServerMiddleware puts the owner in the
+        scope under ``resource_owner`` (see http_streamable.py), using the same
+        literal key; ``user_id`` is the token's ``sub`` claim."""
+        resource_owner = scope.get("resource_owner")
+        return getattr(resource_owner, "user_id", None)
 
     async def _handle_session_request(
         self,
@@ -835,6 +850,18 @@ class HTTPSessionManager:
 
         # Existing session case
         if request_mcp_session_id and request_mcp_session_id in self._server_instances:
+            # A session belongs to the user who opened it. If this request is
+            # authenticated as someone else, treat the session as if it weren't
+            # there (404), so a leaked session id can't be used to send on,
+            # read, or end another user's session. Sessions opened without auth
+            # store a None owner and keep working unchanged.
+            if self._session_owners.get(request_mcp_session_id) != self._request_owner(scope):
+                response = _create_transport_error_response(
+                    HTTPStatus.NOT_FOUND, "Not Found: Invalid or expired session ID"
+                )
+                await response(scope, receive, send)
+                return
+
             transport = self._server_instances[request_mcp_session_id]
             logger.debug("Session already exists, handling request directly")
             await self._handle_session_request(
@@ -880,6 +907,7 @@ class HTTPSessionManager:
                     raise RuntimeError("MCP session ID not set")
                 self._server_instances[http_transport.mcp_session_id] = http_transport
                 self._last_activity[http_transport.mcp_session_id] = _now()
+                self._session_owners[http_transport.mcp_session_id] = self._request_owner(scope)
                 logger.info(f"Created new transport with session ID: {new_session_id}")
 
                 # Define the server runner
