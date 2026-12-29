@@ -8,9 +8,9 @@ import ipaddress
 import json
 import logging
 import re
-from collections.abc import AsyncIterator
+from collections.abc import AsyncIterator, Callable, Coroutine
 from http import HTTPStatus
-from typing import Optional
+from typing import Any, Optional
 from uuid import uuid4
 
 import anyio
@@ -426,7 +426,10 @@ class HTTPSessionManager:
         async with anyio.create_task_group() as tg:
             self._task_group = tg
             if self.session_timeout_seconds is not None and not self.stateless:
-                tg.start_soon(self._run_idle_session_cleanup)
+                # mypy checks for Python 3.10, where it can't read anyio 4.17's typing of start_soon
+                # and rejects a function without arguments, so this one's are left open.
+                cleanup: Callable[..., Coroutine[Any, Any, None]] = self._run_idle_session_cleanup
+                tg.start_soon(cleanup)
             logger.info("HTTP session manager started")
             try:
                 yield
