@@ -250,7 +250,7 @@ The `arcade` CLI (`libs/arcade-cli/arcade_cli/main.py`) is typer-based. Key comm
 | `ARCADE_API_KEY` | API key for Arcade Cloud (deploy, evals) |
 | `ARCADE_API_BASE_URL` | Arcade API endpoint (default: `https://api.arcade.dev`) |
 | `ARCADE_ENVIRONMENT` | Environment label (`dev`, `prod`) — used in telemetry |
-| `ARCADE_AUTH_DISABLED` | Disable worker JWT auth (not for production) |
+| `ARCADE_AUTH_DISABLED` | Disable worker JWT auth (not for production). `/worker/*` then gets the Host and Origin checks `/mcp` has |
 | `ARCADE_USAGE_TRACKING=0` | Opt out of CLI usage tracking |
 | `ARCADE_DISABLE_AUTOUPDATE=1` | Disable CLI auto-update checks |
 | Any non-`MCP_`/`_` prefixed var | Automatically available as a tool secret via `context.get_secret()` |
