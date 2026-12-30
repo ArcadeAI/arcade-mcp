@@ -551,7 +551,9 @@ class TestDependencyBundling:
                 mode=self.mode,
                 target=self.target,
                 wheels=[
-                    BundledWheel("acme-billing", "2.3.1", wheel.name, "ab" * 32, 5, wheel, "acme")
+                    BundledWheel(
+                        "acme-billing", "2.3.1", wheel.name, "ab" * 32, 5, wheel, "acme", True
+                    )
                 ],
             )
 
