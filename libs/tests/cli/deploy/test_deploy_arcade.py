@@ -520,3 +520,74 @@ class TestDeploymentRunners:
         monkeypatch.setattr(deploy, "fetch_discovery", lambda url: document)
 
         assert deploy.deployment_runners("http://engine.test") == PY312
+
+
+class TestDependencyBundling:
+    BUNDLING_RUNNER = [
+        DeploymentsRunner(
+            language="python",
+            version="3.12",
+            platform="manylinux_2_41",
+            architecture="amd64",
+            bundled_dependencies=1,
+        )
+    ]
+
+    def test_the_flag_bundles_wheels_and_a_manifest_into_the_upload(
+        self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch, engine: FakeEngine
+    ) -> None:
+        from arcade_cli.deploy_bundle import BundledWheel, BundlePlan, Bundling
+
+        project = arcade_project(tmp_path, monkeypatch)
+        monkeypatch.setattr(deploy_arcade, "deployment_runners", lambda url: self.BUNDLING_RUNNER)
+        wheel = tmp_path / "acme_billing-2.3.1-py3-none-any.whl"
+        wheel.write_bytes(b"wheel")
+        seen: list[str] = []
+
+        def build(self: Bundling, project_dir: Path, protocol: str, **kwargs: Any) -> BundlePlan:
+            seen.append(f"{self.mode}/{protocol}")
+            assert self.target is not None
+            return BundlePlan(
+                mode=self.mode,
+                target=self.target,
+                wheels=[
+                    BundledWheel("acme-billing", "2.3.1", wheel.name, "ab" * 32, 5, wheel, "acme")
+                ],
+            )
+
+        monkeypatch.setattr(Bundling, "build", build)
+
+        deploy_server_logic(
+            entrypoint="server.py",
+            skip_validate=True,
+            server_name="srv",
+            server_version="1.0.0",
+            secrets="auto",
+            host=None,
+            port=None,
+            force_tls=False,
+            force_no_tls=False,
+            debug=False,
+            bundle_dependencies="all",
+        )
+
+        assert seen == ["all/arcade"]
+        files = bundle_files(engine.created[0])
+        assert files["srv/vendor/wheels/acme_billing-2.3.1-py3-none-any.whl"] == b"wheel"
+        manifest = json.loads(files["srv/vendor/wheels/manifest.json"])
+        assert manifest["mode"] == "all"
+        assert manifest["target"]["arch"] == "x86_64"
+        assert project.joinpath("vendor").exists() is False
+
+    def test_bundling_against_an_engine_without_an_architecture_is_refused_before_upload(
+        self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch, engine: FakeEngine
+    ) -> None:
+        arcade_project(
+            tmp_path,
+            monkeypatch,
+            pyproject_extra='\n[tool.arcade.deploy]\nbundle_dependencies = "private"\n',
+        )
+
+        with pytest.raises(ProjectCheckError, match="runner architecture"):
+            run_deploy(skip_validate=True)
+        assert not engine.uploaded

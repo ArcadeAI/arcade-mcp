@@ -5,23 +5,16 @@
     <meta name="viewport" content="width=device-width, initial-scale=1.0" />
     <title>{% block title %}{% endblock %}</title>
 
-    <link rel="icon" type="image/svg+xml" href="https://cdn.arcade.dev/favicons/favicon.svg" />
+    <link rel="icon" type="image/svg+xml" href="https://app.arcade.dev/assets/favicon.svg" />
+    <link rel="icon" type="image/png" sizes="32x32" href="https://app.arcade.dev/assets/favicon.png" />
+    <link rel="apple-touch-icon" href="https://app.arcade.dev/assets/webclip.png" />
+    {# Bump the version and the sha384 integrity hash together. #}
     <link
-      rel="icon"
-      type="image/png"
-      sizes="32x32"
-      href="https://cdn.arcade.dev/favicons/favicon-32x32.png"
-    />
-    <link
-      rel="icon"
-      type="image/png"
-      sizes="16x16"
-      href="https://cdn.arcade.dev/favicons/favicon-16x16.png"
-    />
-    <link
-      rel="apple-touch-icon"
-      sizes="180x180"
-      href="https://cdn.arcade.dev/favicons/apple-touch-icon.png"
+      rel="stylesheet"
+      href="https://cdn.jsdelivr.net/npm/@arcadeai/design-system@3.41.1/dist/assets/index.min.css"
+      integrity="sha384-RqViszqiUdzqhQhbdy9vp8fQYiOsf5cVU2h+ajCDYjs4RNGhwChUHN4OxHdq0hW1"
+      crossorigin="anonymous"
+      referrerpolicy="no-referrer"
     />
 
     <style>
@@ -33,11 +26,18 @@
         box-sizing: border-box;
       }
 
+      .monospace, pre, code {
+        scrollbar-color: transparent transparent;
+      }
+      .monospace:hover, pre:hover, code:hover {
+        scrollbar-color: #666 transparent;
+      }
+
       body {
         min-height: 100vh;
         margin: 0;
-        font-family: -apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, sans-serif;
-        background: radial-gradient(circle at top, color-mix(in srgb, var(--primary, #ED155D) 20%, transparent), #050505 55%);
+        font-family: var(--font-sans, -apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, sans-serif);
+        background: radial-gradient(circle at top, color-mix(in srgb, var(--primary, #C3FF00) 20%, transparent), #050505 55%);
         color: var(--text-primary, #f7f7f7);
         display: flex;
         justify-content: center;
@@ -46,6 +46,7 @@
       }
 
       h1, h2, h3, h4, h5, h6 {
+        font-family: var(--font-serif, Cambria, Times, serif);
         margin: 0;
         line-height: 1.3;
       }
@@ -92,12 +93,141 @@
       }
 
       a {
-        color: var(--primary, #ED155D);
+        color: var(--primary, #C3FF00);
         text-decoration: none;
       }
 
       a:hover {
-        color: color-mix(in srgb, var(--primary, #ED155D), #ffffff 20%);
+        color: color-mix(in srgb, var(--primary, #C3FF00), #000000 20%);
+      }
+
+      .monospace {
+        font-family: var(--font-mono, 'JetBrains Mono', 'SFMono-Regular', monospace);
+      }
+
+      .arc-stack {
+        display: flex;
+        flex-direction: column;
+        gap: 12px;
+        align-items: center;
+        text-align: center;
+      }
+
+      .arc-stack p {
+        font-size: 1rem;
+        color: var(--text-secondary, #d6d6d6);
+      }
+
+      .error-header {
+        text-align: center;
+        display: flex;
+        flex-direction: column;
+        gap: 12px;
+      }
+
+      .error-header p {
+        font-size: 1rem;
+        color: var(--text-secondary, #d6d6d6);
+      }
+
+      .docs-link {
+        color: var(--primary, #C3FF00);
+        text-decoration: none;
+        font-weight: 500;
+        transition: color 0.2s ease;
+      }
+
+      .docs-link:hover {
+        color: color-mix(in srgb, var(--primary, #C3FF00), #000000 20%);
+        text-decoration: underline;
+      }
+
+      .developer-section {
+        display: flex;
+        flex-direction: column;
+        gap: 16px;
+        align-items: center;
+      }
+
+      .developer-toggle {
+        border-radius: 999px;
+        border: 1px solid color-mix(in srgb, var(--border-default, #2f2f2f), transparent 10%);
+        background: transparent;
+        color: var(--text-secondary, #d6d6d6);
+        font-weight: 500;
+        font-size: 0.875rem;
+        padding: 10px 20px;
+        cursor: pointer;
+        transition: all 0.2s ease;
+      }
+
+      .developer-toggle:hover {
+        border-color: color-mix(in srgb, var(--border-default, #2f2f2f), #ffffff 15%);
+        background: rgba(255, 255, 255, 0.03);
+      }
+
+      .developer-details {
+        width: 100%;
+        display: grid;
+        grid-template-rows: 0fr;
+        transition: grid-template-rows 0.3s ease, opacity 0.3s ease;
+        opacity: 0;
+      }
+
+      .developer-details.show {
+        grid-template-rows: 1fr;
+        opacity: 1;
+      }
+
+      .developer-details-inner {
+        overflow: hidden;
+        display: flex;
+        flex-direction: column;
+        gap: 24px;
+      }
+
+      .developer-prompt {
+        border-radius: 18px;
+        border: 1px solid color-mix(in srgb, var(--border-default, #2d2d2d), transparent 25%);
+        background: color-mix(in srgb, var(--surface-card, #141414) 85%, transparent);
+        cursor: copy;
+        transition: border-color 0.2s ease;
+      }
+
+      .developer-prompt:hover {
+        border-color: color-mix(in srgb, var(--border-default, #2f2f2f), #ffffff 15%);
+      }
+
+      .developer-prompt-header {
+        display: flex;
+        justify-content: space-between;
+        align-items: center;
+        gap: 12px;
+        padding: 12px 16px 12px 20px;
+        border-bottom: 1px solid color-mix(in srgb, var(--border-default, #2d2d2d), transparent 25%);
+        font-size: 0.8125rem;
+        color: var(--text-muted, #b0b0b0);
+      }
+
+      .developer-prompt-copy {
+        border-radius: 999px;
+        border: 1px solid color-mix(in srgb, var(--border-default, #2f2f2f), transparent 10%);
+        background: transparent;
+        color: var(--text-secondary, #d6d6d6);
+        font-weight: 500;
+        font-size: 0.8125rem;
+        padding: 6px 14px;
+        cursor: pointer;
+      }
+
+      .developer-prompt-text {
+        margin: 0;
+        padding: 16px 20px 20px;
+        white-space: pre-wrap;
+        overflow-wrap: anywhere;
+        font-size: 0.8125rem;
+        line-height: 1.6;
+        color: var(--text-secondary, #d6d6d6);
       }
 
       .branding {
@@ -114,20 +244,49 @@
         color: var(--text-muted, #bcbcbc);
       }
 
-      .docs-link {
-        color: var(--primary, #ED155D);
-        text-decoration: none;
-        font-weight: 500;
-        transition: color 0.2s ease;
-      }
-
-      .docs-link:hover {
-        color: color-mix(in srgb, var(--primary, #ED155D), #ffffff 20%);
-        text-decoration: underline;
-      }
-
       {% block styles %}{% endblock %}
     </style>
+    <script>
+      function toggleDeveloperInfo() {
+        const details = document.getElementById('developerDetails');
+        const button = document.querySelector('.developer-toggle');
+
+        if (details.classList.contains('show')) {
+          details.classList.remove('show');
+          button.textContent = button.dataset.showLabel || 'Show developer info';
+        } else {
+          details.classList.add('show');
+          button.textContent = button.dataset.hideLabel || 'Hide developer info';
+        }
+      }
+
+      function copyDeveloperPrompt(block) {
+        const selection = window.getSelection();
+        if (selection && !selection.isCollapsed && block.contains(selection.anchorNode)) {
+          return;
+        }
+        const text = block.querySelector('.developer-prompt-text');
+        const button = block.querySelector('.developer-prompt-copy');
+        Promise.resolve()
+          .then(() => navigator.clipboard.writeText(text.textContent.trim()))
+          .then(
+            () => {
+              button.textContent = 'Copied';
+              setTimeout(() => { button.textContent = 'Copy'; }, 2000);
+            },
+            () => selection.selectAllChildren(text)
+          );
+      }
+
+      document.addEventListener('DOMContentLoaded', () => {
+        document.querySelectorAll('.developer-toggle').forEach((button) => {
+          button.addEventListener('click', toggleDeveloperInfo);
+        });
+        document.querySelectorAll('.developer-prompt').forEach((block) => {
+          block.addEventListener('click', () => copyDeveloperPrompt(block));
+        });
+      });
+    </script>
     {% block scripts %}{% endblock %}
   </head>
   <body>
@@ -149,4 +308,3 @@
     </main>
   </body>
 </html>
-

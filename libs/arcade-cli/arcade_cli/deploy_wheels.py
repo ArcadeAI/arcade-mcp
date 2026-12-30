@@ -32,6 +32,14 @@ from packaging.utils import canonicalize_name
 
 from arcade_cli.context import DeploymentsRunner
 from arcade_cli.deploy_checks import Protocol, declared_specs, install_source
+from arcade_cli.deploy_indexes import (
+    INDEX_OPTION,
+    AuthorIndexes,
+    is_pypi,
+    load_author_indexes,
+    normalize_index_url,
+)
+from arcade_cli.start_command import load_toml
 
 ARCHITECTURES = ("x86_64", "aarch64")
 
@@ -55,10 +63,22 @@ _CHECK_WORKERS = 8
 
 _PINNED = re.compile(r"^([A-Za-z0-9][A-Za-z0-9._-]*)(?:\[[^\]]*\])?==([^\s;\\]+)")
 _NO_WHEELS = re.compile(r"Because ([A-Za-z0-9][A-Za-z0-9._-]*)==(\S+) has no usable wheels")
-_INDEX_OPTION = re.compile(
-    r"^(--index-url|-i|--extra-index-url|--find-links|-f|--no-index)(?:\s*=\s*|\s+|$)(\S*)$"
-)
+_INDEX_OPTION = INDEX_OPTION
 _INCLUDE = re.compile(r"^(?:-r|--requirement)(?:\s*=\s*|\s+)(\S+)$")
+
+
+def find_uv() -> str | None:
+    """uv on PATH, else the binary of a ``uv`` package installed next to the CLI."""
+    on_path = shutil.which("uv")
+    if on_path:
+        return on_path
+    try:
+        from uv import find_uv_bin
+
+        return str(find_uv_bin())
+    except (ImportError, FileNotFoundError):
+        return None
+
 
 # Runs uv with these arguments in the project directory, with ``stdin`` as its input.
 UvRunner = Callable[[list[str], str, int], subprocess.CompletedProcess[str]]
@@ -82,10 +102,12 @@ def check_wheels(
     protocol: Protocol,
     runners: list[DeploymentsRunner],
     run_uv: UvRunner | None = None,
+    indexes: AuthorIndexes | None = None,
 ) -> WheelCheckResult:
     """Name the dependencies with no prebuilt wheel for each Python runner.
 
     ``run_uv`` replaces the uv subprocess, for tests; by default uv is found on ``PATH``.
+    ``indexes`` is the deployer's own index config, read from this machine by default.
     """
     result = WheelCheckResult()
     python_runners = [r for r in runners if r.language == "python"]
@@ -95,15 +117,17 @@ def check_wheels(
     if source is None:
         return result
     if run_uv is None:
-        uv = shutil.which("uv")
+        uv = find_uv()
         if uv is None:
             result.notes.append(
-                "uv isn't on PATH, so dependencies weren't checked for prebuilt wheels "
-                "for the runner. Install uv to have them checked."
+                "uv isn't installed, so dependencies weren't checked for prebuilt wheels "
+                "for the runner. Install it (`pip install uv`) to have them checked."
             )
             return result
         run_uv = _subprocess_runner(uv, project_dir)
 
+    if indexes is None:
+        indexes = load_author_indexes(project_dir)
     try:
         requirements, index_args = _requirements(project_dir, source, run_uv)
     except _Unfinished as e:
@@ -111,6 +135,7 @@ def check_wheels(
         return result
     if requirements.path == "-" and not requirements.text.strip():
         return result
+    index_args = [*index_args, *author_index_args(project_dir, source, index_args, indexes)]
 
     for runner in python_runners:
         label = f"{runner.platform}, Python {runner.version}"
@@ -188,6 +213,9 @@ def _requirements(
         # Passed as a path, not as an `-r` line on stdin: uv can't parse a Windows path there.
         path = project_dir / "requirements.txt"
         return _Requirements(str(path)), _index_options(path)
+    if source == "pyproject.toml" and _has_uv_sources(project_dir):
+        # As a path, so uv applies [tool.uv.sources]: explicit private indexes among them.
+        return _Requirements(str(project_dir / "pyproject.toml")), []
     specs = declared_specs(project_dir, source)
     index_args: list[str] = []
     if source == "fastmcp.json":
@@ -195,6 +223,51 @@ def _requirements(
         if included is not None:
             index_args = _index_options(included)
     return _Requirements("-", "".join(f"{spec}\n" for spec in specs)), index_args
+
+
+def author_index_args(
+    project_dir: Path, source: str, bundle_args: list[str], indexes: AuthorIndexes
+) -> list[str]:
+    """uv arguments for the deployer's own indexes that uv wouldn't otherwise use.
+
+    uv reads its own environment variables and config files by itself. Two things it
+    misses: the private registries a uv.lock pins packages to (``uv export`` drops them),
+    and pip's config, which uv ignores. pip's indexes are passed only when neither the
+    bundle nor uv names an index of its own.
+    """
+    args: list[str] = []
+    if source == "uv.lock":
+        for registry in lock_registries(project_dir):
+            name = indexes.name_for(registry)
+            args.extend(["--index", f"{name}={registry}" if name else registry])
+    if not bundle_args:
+        args.extend(indexes.pip_index_args())
+    return args
+
+
+def lock_registries(project_dir: Path) -> list[str]:
+    """The registries other than PyPI that uv.lock takes packages from."""
+    try:
+        lock = load_toml(project_dir / "uv.lock")
+    except Exception:
+        return []
+    found: dict[str, str] = {}
+    for package in lock.get("package") or []:
+        registry = ((package.get("source") or {}) if isinstance(package, dict) else {}).get(
+            "registry"
+        )
+        if isinstance(registry, str) and "://" in registry and not is_pypi(registry):
+            found.setdefault(normalize_index_url(registry), registry)
+    return sorted(found.values())
+
+
+def _has_uv_sources(project_dir: Path) -> bool:
+    try:
+        return bool(
+            load_toml(project_dir / "pyproject.toml").get("tool", {}).get("uv", {}).get("sources")
+        )
+    except Exception:
+        return False
 
 
 def _fastmcp_requirements_file(project_dir: Path) -> Path | None:
