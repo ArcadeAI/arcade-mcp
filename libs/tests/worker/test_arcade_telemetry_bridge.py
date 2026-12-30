@@ -254,14 +254,19 @@ def test_otel_handler_uses_builtin_when_arcade_telemetry_absent(
 def test_create_arcade_mcp_starts_with_otlp_endpoint_and_noop_providers(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    from opentelemetry import _logs, metrics, trace
-    from opentelemetry._logs import NoOpLoggerProvider
+    from opentelemetry import metrics, trace
+    try:
+        from opentelemetry.logs import NoOpLoggerProvider, set_logger_provider
+    except ImportError:
+        from opentelemetry._logs import NoOpLoggerProvider, set_logger_provider
     from opentelemetry.metrics import NoOpMeterProvider
     from opentelemetry.trace import NoOpTracerProvider
 
     monkeypatch.setattr(trace, "_TRACER_PROVIDER", NoOpTracerProvider())
     monkeypatch.setattr(metrics._internal, "_METER_PROVIDER", NoOpMeterProvider())
-    monkeypatch.setattr(_logs._internal, "_LOGGER_PROVIDER", NoOpLoggerProvider())
+    # The logs API's internal module moved in opentelemetry-api 1.46; the function's
+    # globals are that module's namespace in every version.
+    monkeypatch.setitem(set_logger_provider.__globals__, "_LOGGER_PROVIDER", NoOpLoggerProvider())
     monkeypatch.setenv("MCP_SERVER_NAME", "test-mcp")
     monkeypatch.setenv("MCP_SERVER_VERSION", "0.1.0")
     monkeypatch.setenv("OTEL_EXPORTER_OTLP_ENDPOINT", "http://127.0.0.1:4318")

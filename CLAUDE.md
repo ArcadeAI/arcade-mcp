@@ -148,7 +148,7 @@ Context uses a `ContextVar` (`_current_model_context`) for per-request isolation
 |--------------|-----------|------------|
 | `ServerSettings` | `MCP_SERVER_` | `name`, `version`, `title`, `instructions` |
 | `ArcadeSettings` | `ARCADE_` | `api_key`, `api_url`, `server_secret` (alias: `ARCADE_WORKER_SECRET`), `environment`, `auth_disabled` |
-| `TransportSettings` | `MCP_TRANSPORT_` | `session_timeout_seconds`, `max_sessions`, `cleanup_interval_seconds` |
+| `TransportSettings` | `MCP_TRANSPORT_` | `session_timeout_seconds`, `max_sessions`, `cleanup_interval_seconds`, `allowed_origins`, `allowed_hosts` (extra Host headers on a loopback bind, e.g. a tunnel; `*` turns the check off) |
 | `MiddlewareSettings` | `MCP_MIDDLEWARE_` | `enable_logging`, `log_level`, `enable_error_handling`, `mask_error_details` |
 | `NotificationSettings` | `MCP_NOTIFICATION_` | `rate_limit_per_minute`, `default_debounce_ms` |
 | `ResourceServerSettings` | `MCP_RESOURCE_SERVER_` | `canonical_url`, `authorization_servers` (JSON array) |
@@ -245,8 +245,8 @@ The `arcade` CLI (`libs/arcade-cli/arcade_cli/main.py`) is typer-based. Key comm
 |---------|---------|
 | `ARCADE_WORKER_SECRET` | Enables `/worker/*` endpoints for Arcade Engine integration |
 | `ARCADE_WORKER_SECRETS` | JSON array of secrets `/worker/*` accepts alongside `ARCADE_WORKER_SECRET` (never signs with), for zero-downtime worker secret rotation |
-| `ARCADE_DISABLED_TOOLS` | Comma-separated `ToolkitName::ToolName` pairs to exclude from catalog |
-| `ARCADE_DISABLED_TOOLKITS` | Comma-separated toolkit names to exclude from catalog |
+| `ARCADE_DISABLED_TOOLS` | Tools to exclude from catalog, separated by commas, semicolons, spaces or newlines. Write `Toolkit.Tool` (e.g. `Admin.ExportV2`), the form every consumer of this variable accepts; `Toolkit_Tool` and `Toolkit::Tool` are accepted aliases, and the tool part may be the function name (`Admin.export_v2`) or a `@tool(name=...)` name as written. Case-insensitive. Quotes around an entry and an `@version` suffix are ignored, so an entry disables the tool at every version. A malformed entry disables nothing and logs a warning; an entry that matches nothing is reported when an MCP server starts |
+| `ARCADE_DISABLED_TOOLKITS` | Toolkit names to exclude from catalog (e.g. `Admin`), separated like `ARCADE_DISABLED_TOOLS`. The given name (`admin_tools`), catalog name (`AdminTools`) and package name (`arcade-admin-tools`) all match. Case-insensitive. Quotes and an `@version` suffix are ignored. A malformed entry disables nothing and logs a warning; an entry that matches nothing is reported when an MCP server starts |
 | `ARCADE_API_KEY` | API key for Arcade Cloud (deploy, evals) |
 | `ARCADE_API_BASE_URL` | Arcade API endpoint (default: `https://api.arcade.dev`) |
 | `ARCADE_ENVIRONMENT` | Environment label (`dev`, `prod`) — used in telemetry |

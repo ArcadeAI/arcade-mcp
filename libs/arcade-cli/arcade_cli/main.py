@@ -1197,6 +1197,20 @@ def deploy(
         help="Disable TLS for the connection to the Arcade Engine",
         hidden=True,
     ),
+    bundle_dependencies: Optional[str] = typer.Option(
+        None,
+        "--bundle-dependencies",
+        help=(
+            "Upload the server's Python dependencies as wheels built for the runner, inside "
+            "the bundle, so the runner doesn't contact your package index. `private` bundles "
+            "the packages from indexes other than public PyPI in your own uv or pip config; "
+            "`all` bundles everything, for clusters with no internet access; `off` bundles "
+            "nothing. Overrides bundle_dependencies in [tool.arcade.deploy]."
+        ),
+        show_choices=True,
+        rich_help_panel="Advanced",
+        click_type=click.Choice(["off", "private", "all"], case_sensitive=False),
+    ),
     debug: bool = typer.Option(False, "--debug", "-d", help="Show debug information"),
 ) -> None:
     """
@@ -1210,6 +1224,7 @@ def deploy(
         arcade deploy
         arcade deploy --entrypoint src/server.py
         arcade deploy --skip-validate --server-name my_server_name --server-version 1.0.0
+        arcade deploy --bundle-dependencies private
     """
     from arcade_cli.deploy import deploy_server_logic
 
@@ -1231,6 +1246,7 @@ def deploy(
             force_no_tls=force_no_tls,
             debug=debug,
             provider=provider,
+            bundle_dependencies=bundle_dependencies,
         )
     except Exception as e:
         handle_cli_error("Failed to deploy server", e, debug)

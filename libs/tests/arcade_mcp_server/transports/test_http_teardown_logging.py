@@ -87,7 +87,6 @@ async def _wait_until(condition: Callable[[], bool], timeout: float = 2.0) -> No
 async def _client(
     mcp_server: MCPServer, *, stateless: bool, json_response: bool = True
 ) -> AsyncIterator[httpx.AsyncClient]:
-    mcp_server.allowed_origins = ["*"]
     manager = HTTPSessionManager(
         server=mcp_server, json_response=json_response, stateless=stateless
     )
