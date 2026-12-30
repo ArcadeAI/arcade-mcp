@@ -35,11 +35,11 @@ Design overview
 import json
 import logging
 import re
-from collections.abc import AsyncIterator, Awaitable, Callable
+from collections.abc import AsyncIterator, Awaitable, Callable, Coroutine
 from contextlib import asynccontextmanager
 from dataclasses import dataclass
 from http import HTTPStatus
-from typing import cast
+from typing import Any, cast
 
 import anyio
 from anyio.streams.memory import MemoryObjectReceiveStream, MemoryObjectSendStream
@@ -958,7 +958,10 @@ class HTTPStreamableTransport:
                 except Exception:
                     logger.exception("Error in message router")
 
-            tg.start_soon(message_router)
+            # mypy checks for Python 3.10, where it can't read anyio 4.17's typing of start_soon
+            # and rejects a function without arguments, so this one's are left open.
+            router: Callable[..., Coroutine[Any, Any, None]] = message_router
+            tg.start_soon(router)
 
             try:
                 yield read_stream, write_stream
