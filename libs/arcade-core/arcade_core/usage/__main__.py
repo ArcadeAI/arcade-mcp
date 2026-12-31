@@ -1,6 +1,6 @@
 """Entry point for detached usage tracking subprocess.
 
-This module is invoked as `python -m arcade_core.usage` and expects
+`UsageService.capture` runs `main()` in a separate Python process and expects
 event data to be passed via the ARCADE_USAGE_EVENT_DATA environment variable.
 """
 

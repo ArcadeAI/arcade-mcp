@@ -36,7 +36,8 @@ def test_capture_windows_prefers_pythonw_and_hides_window() -> None:
     cmd = args[0]
 
     assert cmd[0].lower().endswith("pythonw.exe")
-    assert cmd[1:] == ["-m", "arcade_core.usage"]
+    assert cmd[1:3] == ["-I", "-c"]
+    assert cmd[3].endswith("from arcade_core.usage.__main__ import main; main()")
 
     flags = kwargs["creationflags"]
     assert flags & 0x00000200  # CREATE_NEW_PROCESS_GROUP
@@ -70,7 +71,8 @@ def test_capture_windows_falls_back_to_python_when_pythonw_missing() -> None:
     args, _kwargs = mock_popen.call_args
     cmd = args[0]
     assert cmd[0] == r"C:\Python\python.exe"
-    assert cmd[1:] == ["-m", "arcade_core.usage"]
+    assert cmd[1:3] == ["-I", "-c"]
+    assert cmd[3].endswith("from arcade_core.usage.__main__ import main; main()")
 
 
 def test_capture_non_windows_uses_start_new_session() -> None:

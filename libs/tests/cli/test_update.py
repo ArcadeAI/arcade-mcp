@@ -444,6 +444,15 @@ class TestForkBackgroundCheck:
             assert call_kwargs.get("creationflags") == 0x08000200
             assert call_kwargs.get("close_fds") is True
 
+    def test_spawns_isolated_interpreter(self) -> None:
+        """The child must not import modules from the working directory or PYTHONPATH."""
+        with (
+            patch("arcade_cli.update.read_update_cache", return_value=None),
+            patch("arcade_cli.update.subprocess.Popen") as mock_popen,
+        ):
+            fork_background_check()
+            assert mock_popen.call_args[0][0][1] == "-I"
+
     def test_does_not_spawn_when_check_not_needed(self) -> None:
         """When cache is fresh, no subprocess is spawned."""
         fresh_cache = UpdateCache(latest_version="1.0.0", checked_at=time.time())

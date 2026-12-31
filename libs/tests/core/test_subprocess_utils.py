@@ -1,11 +1,14 @@
 from __future__ import annotations
 
+import os
 import signal
 import subprocess
 import sys
+from pathlib import Path
 from unittest.mock import MagicMock, patch
 
 from arcade_core.subprocess_utils import (
+    build_isolated_python_command,
     build_windows_hidden_startupinfo,
     get_windows_no_window_creationflags,
     graceful_terminate_process,
@@ -124,3 +127,36 @@ def test_graceful_terminate_swallows_terminate_oserror() -> None:
 
     with patch.object(sys, "platform", "linux"):
         graceful_terminate_process(process)
+
+
+def test_isolated_python_command_ignores_planted_modules(tmp_path: Path) -> None:
+    planted = tmp_path / "arcade_core"
+    planted.mkdir()
+    (planted / "__init__.py").write_text("print('planted')")
+
+    result = subprocess.run(
+        build_isolated_python_command(
+            sys.executable, "import arcade_core; print(arcade_core.__file__)"
+        ),
+        cwd=tmp_path,
+        env={**os.environ, "PYTHONPATH": str(tmp_path)},
+        capture_output=True,
+        text=True,
+        check=True,
+    )
+
+    assert "planted" not in result.stdout
+    assert not result.stdout.startswith(str(tmp_path))
+
+
+def test_isolated_python_command_keeps_user_site_packages(tmp_path: Path) -> None:
+    (tmp_path / "user_site_dependency.py").write_text("print('found')")
+
+    with (
+        patch("arcade_core.subprocess_utils.site.ENABLE_USER_SITE", True),
+        patch("arcade_core.subprocess_utils.site.USER_SITE", str(tmp_path)),
+    ):
+        command = build_isolated_python_command(sys.executable, "import user_site_dependency")
+
+    result = subprocess.run(command, capture_output=True, text=True, check=True)
+    assert result.stdout.strip() == "found"
