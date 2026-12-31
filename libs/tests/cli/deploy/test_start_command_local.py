@@ -20,6 +20,7 @@ from arcade_cli.start_command import (
     StartCommand,
     StartCommandError,
     TokenRequiredError,
+    _expand_variables,
     fetch_well_known,
     list_tools,
     resolve_start_command,
@@ -27,6 +28,8 @@ from arcade_cli.start_command import (
 )
 
 FAKES = Path(__file__).parent / "start_command_servers" / "fakes"
+
+posix_only = pytest.mark.skipif(sys.platform == "win32", reason="Windows has no /bin/sh")
 
 
 def free_port() -> int:
@@ -180,6 +183,83 @@ def test_a_command_that_isnt_installed_is_reported(project: Path) -> None:
         run_locally(start, project),
     ):
         pass
+
+
+@posix_only
+def test_a_missing_program_later_in_the_command_is_reported(project: Path) -> None:
+    start = resolve_start_command(project, command="cd . && no-such-server-command --port $PORT")
+
+    with (
+        pytest.raises(StartCommandError, match="a program it runs wasn't found"),
+        run_locally(start, project),
+    ):
+        pass
+
+
+@pytest.mark.parametrize("port", ["$PORT", "${PORT}", '"$PORT"'])
+def test_the_port_hint_is_filled_in(project: Path, port: str) -> None:
+    start = resolve_start_command(project, command=f"python fake_mcp.py --port {port}")
+
+    with run_locally(start, project) as endpoint:
+        assert endpoint.handshake is not None
+
+
+@pytest.mark.parametrize("port", ["$PORT", "${PORT}", '"$PORT"'])
+def test_the_port_hint_is_filled_in_without_a_shell(
+    project: Path, port: str, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setattr("arcade_cli.start_command._RUNNER_SHELL", None)
+    start = resolve_start_command(project, command=f"python fake_mcp.py --port {port}")
+
+    with run_locally(start, project) as endpoint:
+        assert endpoint.handshake is not None
+
+
+def test_without_a_shell_values_stay_one_argument_and_unset_names_are_empty() -> None:
+    argv = ["serve", "$DIR", "--name=${NAME}!", "$UNSET", "$", "100%"]
+
+    assert _expand_variables(argv, {"DIR": r"C:\My Files", "NAME": "a"}) == [
+        "serve",
+        r"C:\My Files",
+        "--name=a!",
+        "",
+        "$",
+        "100%",
+    ]
+
+
+@posix_only
+def test_the_command_is_read_by_a_shell_and_the_server_under_it_is_stopped(project: Path) -> None:
+    # The trailing `; true` keeps the shell running as the server's parent.
+    command = "cd . && python fake_mcp.py --port ${PORT:-1}; true"
+    start = resolve_start_command(project, command=command)
+
+    with run_locally(start, project) as endpoint:
+        servers = psutil.Process(endpoint.pid).children(recursive=True)
+        assert servers
+
+    assert not any(server.is_running() for server in servers)
+
+
+@posix_only
+def test_a_single_quoted_variable_is_not_filled_in(project: Path) -> None:
+    start = resolve_start_command(project, command="python fake_mcp.py --port '$PORT'")
+
+    with pytest.raises(StartCommandError, match="exited with code 2"), run_locally(start, project):
+        pass
+
+
+@posix_only
+def test_a_background_process_is_stopped_when_the_command_has_exited(project: Path) -> None:
+    command = "sleep 60 & echo $! > background.pid; exit 3"
+    start = resolve_start_command(project, command=command)
+
+    with pytest.raises(StartCommandError, match="exited with code 3"), run_locally(start, project):
+        pass
+
+    pid = int((project / "background.pid").read_text())
+    # A stopped orphan can stay a zombie where nothing reaps it, as in some containers.
+    assert not psutil.pid_exists(pid) or psutil.Process(pid).status() == psutil.STATUS_ZOMBIE
 
 
 def test_a_listener_that_is_not_loopback_is_refused(project: Path) -> None:

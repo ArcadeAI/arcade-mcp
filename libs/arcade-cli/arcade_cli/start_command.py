@@ -11,6 +11,9 @@ The runner starts a deployed MCP server with the command chosen here, the first 
    particular SDK major, so adding it could change the SDK the author tested.
 5. Otherwise the deploy is refused, asking for ``command``.
 
+The runner passes the command to ``/bin/sh -c``, so an explicit ``command`` may use shell
+syntax such as ``$PORT``. The local check runs it the same way.
+
 Server objects are found by parsing the project's source, never by importing it.
 
 ``fastmcp run`` gets fixed flags, so its port and path are known. Every other command's
@@ -58,6 +61,11 @@ RUNNER_PORT = 8000
 FASTMCP_PATH = "/mcp"
 DETECTED_PATHS = ("/mcp", "/")
 MCP_PROTOCOL_VERSION = "2025-06-18"
+
+# The shell the runner gives the command to. Windows has none, so there an author's command
+# is split into arguments and only its variables are filled in.
+_RUNNER_SHELL = None if sys.platform == "win32" else "/bin/sh"
+_SHELL_NOT_FOUND = 127
 
 
 def _fastmcp_run_flags(path: str) -> tuple[str, ...]:
@@ -542,39 +550,95 @@ def run_locally(
     """
     port = _free_port() if start.port is not None else None
     hints = {} if port is not None else {"HOST": RUNNER_HOST, "PORT": str(_free_port())}
-    process = _spawn(start.local_argv(port), project_dir, {**hints, **(env or {})}, debug, python)
+    # Commands name executables from the project's environment (python, fastmcp, uvicorn),
+    # the way the runner's PATH resolves them.
+    bin_dir = str((python or find_python_interpreter(project_dir)).parent)
+    child_env = {**os.environ, **hints, **(env or {})}
+    child_env["PATH"] = bin_dir + os.pathsep + child_env.get("PATH", "")
+    shell = _RUNNER_SHELL if start.source == "command" else None
+    process = _spawn(start, port, project_dir, child_env, bin_dir, debug, shell)
     try:
-        yield _wait_for_endpoint(process, start, port, timeout, debug, headers)
+        try:
+            endpoint = _wait_for_endpoint(process, start, port, timeout, debug, headers)
+        except StartCommandError:
+            if shell and process.poll() == _SHELL_NOT_FOUND:
+                program = _missing_program(shell, start.command, project_dir, child_env)
+                raise _not_found(program, bin_dir) from None
+            raise
+        yield endpoint
     finally:
         stop_process_tree(process)
 
 
 def _spawn(
-    argv: list[str],
+    start: StartCommand,
+    port: int | None,
     project_dir: Path,
-    env: Mapping[str, str] | None,
+    env: Mapping[str, str],
+    bin_dir: str,
     debug: bool,
-    python: Path | None = None,
+    shell: str | None,
 ) -> subprocess.Popen[bytes]:
-    # Commands name executables from the project's environment (python, fastmcp, uvicorn),
-    # the way the runner's PATH resolves them.
-    bin_dir = str((python or find_python_interpreter(project_dir)).parent)
-    child_env = {**os.environ, **(env or {})}
-    child_env["PATH"] = bin_dir + os.pathsep + child_env.get("PATH", "")
-    executable = shutil.which(argv[0], path=child_env["PATH"])
-    if executable is None:
-        raise StartCommandError(
-            f"`{argv[0]}` wasn't found in the project's environment ({bin_dir}) or on PATH."
-        )
+    if shell:
+        argv = [shell, "-c", start.command]
+    else:
+        argv = start.local_argv(port)
+        if start.source == "command":
+            argv = _expand_variables(argv, env)
+        executable = shutil.which(argv[0], path=env["PATH"])
+        if executable is None:
+            raise _not_found(argv[0], bin_dir)
+        argv[0] = executable
     output = None if debug else subprocess.DEVNULL
     return subprocess.Popen(
-        [executable, *argv[1:]],
+        argv,
         cwd=project_dir,
-        env=child_env,
+        env=env,
         stdout=output,
         stderr=output,
         creationflags=get_windows_no_window_creationflags(new_process_group=True),
+        # Its own process group, so what the shell leaves behind can still be found.
+        start_new_session=shell is not None,
     )
+
+
+def _expand_variables(argv: list[str], env: Mapping[str, str]) -> list[str]:
+    """Fill in ``$NAME`` and ``${NAME}``, with an unset name as empty, as a shell does."""
+    return [
+        re.sub(
+            r"\$(?:([A-Za-z_]\w*)|\{([A-Za-z_]\w*)\})",
+            lambda match: env.get(match[1] or match[2], ""),
+            arg,
+        )
+        for arg in argv
+    ]
+
+
+def _missing_program(
+    shell: str, command: str, project_dir: Path, env: Mapping[str, str]
+) -> str | None:
+    """The program ``command`` starts with, when that is what ``shell`` can't find."""
+    first = re.match(r"[\w./+-]+(?!\S)", command)
+    if first is None:
+        return None
+    lookup = subprocess.run(
+        [shell, "-c", 'command -v "$1"', shell, first[0]],
+        cwd=project_dir,
+        env=env,
+        stdout=subprocess.DEVNULL,
+        stderr=subprocess.DEVNULL,
+        check=False,
+    )
+    return first[0] if lookup.returncode else None
+
+
+def _not_found(program: str | None, bin_dir: str) -> StartCommandError:
+    where = f"wasn't found in the project's environment ({bin_dir}) or on PATH."
+    if program is None:
+        return StartCommandError(
+            f"The start command exited with code {_SHELL_NOT_FOUND}: a program it runs {where}"
+        )
+    return StartCommandError(f"`{program}` {where}")
 
 
 def _wait_for_endpoint(
@@ -735,10 +799,9 @@ def _free_port() -> int:
 
 def stop_process_tree(process: subprocess.Popen[bytes], timeout: float = 5.0) -> None:
     """Stop ``process`` and every process it started."""
-    try:
-        descendants = psutil.Process(process.pid).children(recursive=True)
-    except psutil.Error:
-        descendants = []
+    descendants = _process_group(process.pid)
+    with contextlib.suppress(psutil.Error):
+        descendants |= set(psutil.Process(process.pid).children(recursive=True))
     graceful_terminate_process(process)
     for child in descendants:
         with contextlib.suppress(psutil.Error):
@@ -752,6 +815,17 @@ def stop_process_tree(process: subprocess.Popen[bytes], timeout: float = 5.0) ->
     for child in alive:
         with contextlib.suppress(psutil.Error):
             child.kill()
+
+
+def _process_group(leader: int) -> set[psutil.Process]:
+    """The other processes in the group ``leader`` leads, even once ``leader`` has exited."""
+    members: set[psutil.Process] = set()
+    if sys.platform != "win32":
+        for pid in psutil.pids():
+            with contextlib.suppress(OSError, psutil.Error):
+                if pid != leader and os.getpgid(pid) == leader:
+                    members.add(psutil.Process(pid))
+    return members
 
 
 # Speaking MCP
