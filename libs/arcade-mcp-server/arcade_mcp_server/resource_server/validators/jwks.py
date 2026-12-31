@@ -5,6 +5,7 @@ Implements OAuth 2.1 Resource Server token validation using JWT with JWKS.
 """
 
 import binascii
+import math
 import time
 from typing import Any, cast
 
@@ -249,6 +250,17 @@ class JWKSTokenValidator(ResourceServerValidator):
 
         raise InvalidTokenError("No matching key found in JWKS")
 
+    @staticmethod
+    def _validate_numeric_date(value: Any, claim_name: str) -> int | float:
+        """Validate that a JWT NumericDate claim is a finite int or float (not bool)."""
+        if (
+            isinstance(value, bool)
+            or not isinstance(value, (int, float))
+            or not math.isfinite(value)
+        ):
+            raise InvalidTokenError(f"Token '{claim_name}' claim must be a finite number")
+        return value
+
     def _decode_token(self, token: str, signing_key: Any) -> dict[str, Any]:
         """Decode and verify the provided JWT token.
 
@@ -286,19 +298,26 @@ class JWKSTokenValidator(ResourceServerValidator):
         leeway = self.validation_options.leeway
 
         if self.validation_options.verify_exp:
-            exp = decoded.get("exp")
-            if exp is not None and exp + leeway < current_time:
+            exp_raw = decoded.get("exp")
+            if exp_raw is None:
+                raise InvalidTokenError("Token missing 'exp' claim")
+            exp = self._validate_numeric_date(exp_raw, "exp")
+            if exp + leeway < current_time:
                 raise TokenExpiredError("Token has expired")
 
         if self.validation_options.verify_iat:
-            iat = decoded.get("iat")
-            if iat is not None and iat - leeway > current_time:
-                raise InvalidTokenError("Token issued in the future")
+            iat_raw = decoded.get("iat")
+            if iat_raw is not None:
+                iat = self._validate_numeric_date(iat_raw, "iat")
+                if iat - leeway > current_time:
+                    raise InvalidTokenError("Token issued in the future")
 
         if self.validation_options.verify_nbf:
-            nbf = decoded.get("nbf")
-            if nbf is not None and nbf - leeway > current_time:
-                raise InvalidTokenError("Token not yet valid")
+            nbf_raw = decoded.get("nbf")
+            if nbf_raw is not None:
+                nbf = self._validate_numeric_date(nbf_raw, "nbf")
+                if nbf - leeway > current_time:
+                    raise InvalidTokenError("Token not yet valid")
 
         # Manually validate issuer (if enabled)
         if self.validation_options.verify_iss:
@@ -316,7 +335,15 @@ class JWKSTokenValidator(ResourceServerValidator):
 
         # Always validate audience
         token_aud = decoded.get("aud")
-        token_audiences = [token_aud] if isinstance(token_aud, str) else (token_aud or [])
+        if token_aud is None:
+            token_audiences: list[str] = []
+        elif isinstance(token_aud, str):
+            token_audiences = [token_aud]
+        elif isinstance(token_aud, list) and all(isinstance(aud, str) for aud in token_aud):
+            token_audiences = token_aud
+        else:
+            raise InvalidTokenError("Token 'aud' claim must be a string or list of strings")
+
         expected_audiences = [self.audience] if isinstance(self.audience, str) else self.audience
 
         # Token is valid if any of its aud values match any of our expected values
@@ -337,12 +364,12 @@ class JWKSTokenValidator(ResourceServerValidator):
             User ID from 'sub' claim
 
         Raises:
-            InvalidTokenError: If 'sub' claim is missing
+            InvalidTokenError: If 'sub' claim is missing or not a non-empty string
         """
         user_id = decoded.get("sub")
-        if not user_id:
-            raise InvalidTokenError("Token missing 'sub' claim")
-        return cast(str, user_id)
+        if not isinstance(user_id, str) or not user_id.strip():
+            raise InvalidTokenError("Token missing or invalid 'sub' claim")
+        return user_id
 
     def _extract_client_id(self, decoded: dict[str, Any]) -> str | None:
         """Extract client ID from decoded token.
@@ -355,7 +382,11 @@ class JWKSTokenValidator(ResourceServerValidator):
             isolation is keyed on this value, so it must never fall back to a
             placeholder that unrelated clients would share.
         """
-        return decoded.get("client_id") or decoded.get("azp") or None
+        for claim in ("client_id", "azp"):
+            value = decoded.get(claim)
+            if isinstance(value, str) and value.strip():
+                return value
+        return None
 
     def _extract_granted_scopes(self, decoded: dict[str, Any]) -> frozenset[str]:
         """Parse granted scopes from JWT claims.
@@ -435,7 +466,8 @@ class JWKSTokenValidator(ResourceServerValidator):
             decoded = self._decode_token(token, signing_key)
             user_id = self._extract_user_id(decoded)
             client_id = self._extract_client_id(decoded)
-            email = decoded.get("email")
+            raw_email = decoded.get("email")
+            email = raw_email if isinstance(raw_email, str) else None
             granted_scopes = self._extract_granted_scopes(decoded)
 
             return ResourceOwner(
