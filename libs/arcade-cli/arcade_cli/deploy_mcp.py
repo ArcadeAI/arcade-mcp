@@ -405,6 +405,8 @@ def _validate(
         **values.secrets,
         **key_env,
         "ARCADE_WORKER_SECRET": secrets_module.token_urlsafe(32),
+        "ARCADE_WORKER_SECRETS": "",
+        "ARCADE_AUTH_DISABLED": "false",
     }
     try:
         with run_locally(

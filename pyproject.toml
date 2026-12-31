@@ -1,6 +1,6 @@
 [project]
 name = "arcade-mcp"
-version = "1.18.1"
+version = "1.18.2"
 description = "Arcade.dev - Tool Calling platform for Agents"
 readme = "README.md"
 license = { file = "LICENSE" }
@@ -26,6 +26,7 @@ dependencies = [
     "Jinja2==3.1.6",
     "authlib>=1.8.0,<2.0.0",
     "httpx2>=2.13.1,<3.0.0",
+    "pyjwt>=2.12.0,<3.0.0",
     "arcadepy==1.8.0",
     "tqdm==4.67.1",
     "click>=8.3.3,<8.4.0",
