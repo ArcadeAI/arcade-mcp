@@ -332,6 +332,23 @@ def _validate_protocol_version_header(
     return None, header_version
 
 
+# Issuer, client ID and user ID, the same context that scopes tasks. A user ID
+# alone is only unique within one authorization server.
+SessionOwner = tuple[str | None, str | None, str]
+
+
+def _session_owner(scope: Scope) -> SessionOwner | None:
+    """Who a request is authenticated as, or None without front-door auth."""
+    resource_owner = scope.get("resource_owner")
+    if resource_owner is None:
+        return None
+    return (
+        resource_owner.claims.get("iss"),
+        resource_owner.client_id,
+        resource_owner.user_id,
+    )
+
+
 class HTTPSessionManager:
     """Manages HTTP streaming sessions with optional resumability.
 
@@ -397,6 +414,9 @@ class HTTPSessionManager:
         # A session with an open request (e.g. a GET stream) is never idle.
         self._last_activity: dict[str, float] = {}
         self._active_requests: dict[str, int] = {}
+        # Who opened each session, or None without front-door auth. Only they can
+        # use it, so a leaked session ID is no use to another signed-in user.
+        self._session_owners: dict[str, SessionOwner | None] = {}
 
         # Task group will be set during lifespan
         self._task_group: Optional[anyio.abc.TaskGroup] = None
@@ -441,6 +461,7 @@ class HTTPSessionManager:
                 self._server_instances.clear()
                 self._last_activity.clear()
                 self._active_requests.clear()
+                self._session_owners.clear()
 
     async def _run_idle_session_cleanup(self) -> None:
         """Close idle sessions every ``cleanup_interval_seconds`` until shutdown."""
@@ -480,6 +501,7 @@ class HTTPSessionManager:
         self._server_instances.pop(session_id, None)
         self._last_activity.pop(session_id, None)
         self._active_requests.pop(session_id, None)
+        self._session_owners.pop(session_id, None)
 
     async def _handle_session_request(
         self,
@@ -846,6 +868,17 @@ class HTTPSessionManager:
                 await accept_error(scope, receive, send)
                 return
 
+        # --- Session ownership ---
+        # Same answer as an unknown session, so nobody else learns that it exists.
+        if request_mcp_session_id in self._server_instances and self._session_owners.get(
+            request_mcp_session_id
+        ) != _session_owner(scope):
+            response = _create_transport_error_response(
+                HTTPStatus.NOT_FOUND, "Not Found: Invalid or expired session ID"
+            )
+            await response(scope, receive, send)
+            return
+
         # --- Protocol version header validation ---
         # Find the session for the transport (if existing)
         session: ServerSession | None = None
@@ -907,6 +940,7 @@ class HTTPSessionManager:
                     raise RuntimeError("MCP session ID not set")
                 self._server_instances[http_transport.mcp_session_id] = http_transport
                 self._last_activity[http_transport.mcp_session_id] = _now()
+                self._session_owners[http_transport.mcp_session_id] = _session_owner(scope)
                 logger.info(f"Created new transport with session ID: {new_session_id}")
 
                 # Define the server runner
