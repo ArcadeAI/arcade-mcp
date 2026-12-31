@@ -8,9 +8,9 @@ import ipaddress
 import json
 import logging
 import re
-from collections.abc import AsyncIterator
+from collections.abc import AsyncIterator, Callable, Coroutine
 from http import HTTPStatus
-from typing import Optional
+from typing import Any, Optional
 from uuid import uuid4
 
 import anyio
@@ -122,6 +122,7 @@ def _validate_origin(request: Request, allowed_origins: list[str] | None) -> Res
     return None
 
 
+ALLOWED_ORIGINS_SETTING = "MCP_TRANSPORT_ALLOWED_ORIGINS"
 ALLOWED_HOSTS_SETTING = "MCP_TRANSPORT_ALLOWED_HOSTS"
 
 HOST_NOT_ALLOWED_MESSAGE = (
@@ -426,7 +427,10 @@ class HTTPSessionManager:
         async with anyio.create_task_group() as tg:
             self._task_group = tg
             if self.session_timeout_seconds is not None and not self.stateless:
-                tg.start_soon(self._run_idle_session_cleanup)
+                # mypy checks for Python 3.10, where it can't read anyio 4.17's typing of start_soon
+                # and rejects a function without arguments, so this one's are left open.
+                cleanup: Callable[..., Coroutine[Any, Any, None]] = self._run_idle_session_cleanup
+                tg.start_soon(cleanup)
             logger.info("HTTP session manager started")
             try:
                 yield
@@ -521,6 +525,31 @@ class HTTPSessionManager:
         await host_error(scope, receive, send)
         return True
 
+    async def reject_disallowed_origin(self, scope: Scope, receive: Receive, send: Send) -> bool:
+        """Send a 403 and return True if this request's Origin is not allowed."""
+        request = Request(scope, receive)
+        allowed_origins = getattr(self.server, "allowed_origins", None)
+        origin_error = _validate_origin(request, allowed_origins)
+        if origin_error is None:
+            return False
+        origin = request.headers.get("origin", "")
+        if origin == "null":
+            # Local files and sandboxed iframes send "null", so any website can send it too.
+            advice = (
+                "Do not add 'null' to %s: any website can send it. If the request came from a "
+                "page of yours, serve that page over http(s) and add its origin instead."
+            )
+        else:
+            advice = "If it came from a web page of yours, add its origin to %s."
+        logger.warning(
+            "Rejected a request to %s with Origin %r. " + advice,
+            request.url.path,
+            origin[:255],
+            ALLOWED_ORIGINS_SETTING,
+        )
+        await origin_error(scope, receive, send)
+        return True
+
     def _log_request_validation_settings(self) -> None:
         """Log, once at startup, how Origin and Host headers will be checked."""
         allowed_origins = getattr(self.server, "allowed_origins", None)
@@ -590,11 +619,9 @@ class HTTPSessionManager:
             return
 
         # --- Origin validation (ALL methods) ---
-        allowed_origins = getattr(self.server, "allowed_origins", None)
-        origin_error = _validate_origin(request, allowed_origins)
-        if origin_error is not None:
-            await origin_error(scope, receive, send)
+        if await self.reject_disallowed_origin(scope, receive, send):
             return
+        allowed_origins = getattr(self.server, "allowed_origins", None)
 
         # A browser only lets the page read a cross-origin response that names
         # its origin, so an allowed Origin is echoed on every response, not
