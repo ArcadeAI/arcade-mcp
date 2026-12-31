@@ -2461,18 +2461,16 @@ class TestResourceServerSettingsCanonicalUrlValidation:
     """
 
     def test_settings_rejects_canonical_url_with_space(self, monkeypatch):
-        from pydantic import ValidationError
-
         from arcade_mcp_server.settings import MCPSettings
+        from pydantic import ValidationError
 
         monkeypatch.setenv("MCP_RESOURCE_SERVER_CANONICAL_URL", "hello world")
         with pytest.raises(ValidationError):
             MCPSettings.from_env()
 
     def test_settings_rejects_canonical_url_with_fragment(self, monkeypatch):
-        from pydantic import ValidationError
-
         from arcade_mcp_server.settings import MCPSettings
+        from pydantic import ValidationError
 
         monkeypatch.setenv(
             "MCP_RESOURCE_SERVER_CANONICAL_URL", "https://mcp.example.com#fragment"
@@ -2481,9 +2479,8 @@ class TestResourceServerSettingsCanonicalUrlValidation:
             MCPSettings.from_env()
 
     def test_settings_rejects_canonical_url_http_for_non_loopback_host(self, monkeypatch):
-        from pydantic import ValidationError
-
         from arcade_mcp_server.settings import MCPSettings
+        from pydantic import ValidationError
 
         monkeypatch.setenv(
             "MCP_RESOURCE_SERVER_CANONICAL_URL", "http://api.example.com/mcp"
@@ -2501,9 +2498,8 @@ class TestResourceServerSettingsCanonicalUrlValidation:
         assert settings.resource_server.canonical_url == "http://127.0.0.1:8000/mcp"
 
     def test_settings_rejects_canonical_url_with_malformed_percent_escape(self, monkeypatch):
-        from pydantic import ValidationError
-
         from arcade_mcp_server.settings import MCPSettings
+        from pydantic import ValidationError
 
         monkeypatch.setenv(
             "MCP_RESOURCE_SERVER_CANONICAL_URL", "https://mcp.example.com/%zz"
@@ -3156,3 +3152,313 @@ class TestResourceOwnerGrantedScopes:
     def test_granted_scopes_is_frozenset_type(self):
         owner = ResourceOwner(user_id="u")
         assert isinstance(owner.granted_scopes, frozenset)
+
+
+class TestJWKSClaimValidationHardening:
+    """RFC 9068 / RFC 7519 claim presence and type validation in JWKSTokenValidator.
+
+    Guards against:
+    - Tokens omitting ``exp`` (or setting ``exp: null``) silently bypassing
+      expiration checks when ``verify_exp=True``.
+    - Non-numeric / boolean time claims (``exp``, ``iat``, ``nbf``) or
+      malformed ``aud`` claims raising ``TypeError`` (downgraded to generic
+      ``AuthenticationError``, which drops ``error="invalid_token"`` from
+      the 401 ``WWW-Authenticate`` header) or misclassifying booleans as
+      epoch timestamps.
+    - Non-string or whitespace-only ``sub`` / ``client_id`` / ``azp`` claims
+      leaking invalid types onto ``ResourceOwner``.
+    """
+
+    @staticmethod
+    def _mock_jwks_response(jwks_data: dict) -> Mock:
+        mock_response = Mock()
+        mock_response.json.return_value = jwks_data
+        mock_response.raise_for_status = Mock()
+        return mock_response
+
+    @staticmethod
+    def _sign(claims: dict, rsa_joserfc_key) -> str:
+        return jwt.encode({"alg": "RS256", "kid": "test-key-1"}, claims, rsa_joserfc_key)
+
+    @staticmethod
+    def _base_claims() -> dict:
+        now = int(time.time())
+        return {
+            "sub": "user123",
+            "iss": "https://auth.example.com",
+            "aud": "https://mcp.example.com/mcp",
+            "exp": now + 3600,
+            "iat": now,
+        }
+
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize("exp_override", ["omit", None])
+    async def test_missing_exp_rejected_when_verify_exp_enabled(
+        self, rsa_joserfc_key, jwks_data, exp_override
+    ):
+        """With default verify_exp=True, a token without exp must be rejected."""
+        claims = self._base_claims()
+        if exp_override == "omit":
+            claims.pop("exp")
+        else:
+            claims["exp"] = None
+        token = self._sign(claims, rsa_joserfc_key)
+
+        with patch("httpx.AsyncClient.get", return_value=self._mock_jwks_response(jwks_data)):
+            validator = JWKSTokenValidator(
+                jwks_uri="https://auth.example.com/.well-known/jwks.json",
+                issuer="https://auth.example.com",
+                audience="https://mcp.example.com/mcp",
+            )
+            with pytest.raises(InvalidTokenError, match="exp"):
+                await validator.validate_token(token)
+
+    @pytest.mark.asyncio
+    async def test_missing_exp_accepted_when_verify_exp_disabled(
+        self, rsa_joserfc_key, jwks_data
+    ):
+        """Operators opting out via verify_exp=False can still accept tokens without exp."""
+        claims = self._base_claims()
+        claims.pop("exp")
+        token = self._sign(claims, rsa_joserfc_key)
+
+        with patch("httpx.AsyncClient.get", return_value=self._mock_jwks_response(jwks_data)):
+            validator = JWKSTokenValidator(
+                jwks_uri="https://auth.example.com/.well-known/jwks.json",
+                issuer="https://auth.example.com",
+                audience="https://mcp.example.com/mcp",
+                validation_options=AccessTokenValidationOptions(verify_exp=False),
+            )
+            owner = await validator.validate_token(token)
+            assert owner.user_id == "user123"
+
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize("bad_exp", ["9999999999", True, False, {"ts": 1}, [1]])
+    async def test_non_numeric_exp_raises_invalid_token_error(
+        self, rsa_joserfc_key, jwks_data, bad_exp
+    ):
+        """Malformed exp values must raise InvalidTokenError, not TokenExpiredError or AuthenticationError."""
+        claims = {**self._base_claims(), "exp": bad_exp}
+        token = self._sign(claims, rsa_joserfc_key)
+
+        with patch("httpx.AsyncClient.get", return_value=self._mock_jwks_response(jwks_data)):
+            validator = JWKSTokenValidator(
+                jwks_uri="https://auth.example.com/.well-known/jwks.json",
+                issuer="https://auth.example.com",
+                audience="https://mcp.example.com/mcp",
+            )
+            with pytest.raises(InvalidTokenError, match="exp"):
+                await validator.validate_token(token)
+
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize("claim_name", ["iat", "nbf"])
+    @pytest.mark.parametrize("bad_value", ["9999999999", True, False, {"ts": 1}])
+    async def test_non_numeric_iat_and_nbf_raise_invalid_token_error(
+        self, rsa_joserfc_key, jwks_data, claim_name, bad_value
+    ):
+        """Malformed iat/nbf values must raise InvalidTokenError when verified."""
+        claims = {**self._base_claims(), claim_name: bad_value}
+        token = self._sign(claims, rsa_joserfc_key)
+
+        with patch("httpx.AsyncClient.get", return_value=self._mock_jwks_response(jwks_data)):
+            validator = JWKSTokenValidator(
+                jwks_uri="https://auth.example.com/.well-known/jwks.json",
+                issuer="https://auth.example.com",
+                audience="https://mcp.example.com/mcp",
+            )
+            with pytest.raises(InvalidTokenError, match=claim_name):
+                await validator.validate_token(token)
+
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize(
+        "bad_aud",
+        [
+            12345,
+            True,
+            {"https://mcp.example.com/mcp": False},
+            ["https://mcp.example.com/mcp", {"bad": 1}],
+            ["https://mcp.example.com/mcp", 123],
+        ],
+    )
+    async def test_malformed_aud_raises_invalid_token_error(
+        self, rsa_joserfc_key, jwks_data, bad_aud
+    ):
+        """Non-string / non-list-of-strings aud claims must raise InvalidTokenError."""
+        claims = {**self._base_claims(), "aud": bad_aud}
+        token = self._sign(claims, rsa_joserfc_key)
+
+        with patch("httpx.AsyncClient.get", return_value=self._mock_jwks_response(jwks_data)):
+            validator = JWKSTokenValidator(
+                jwks_uri="https://auth.example.com/.well-known/jwks.json",
+                issuer="https://auth.example.com",
+                audience="https://mcp.example.com/mcp",
+            )
+            with pytest.raises(InvalidTokenError, match="aud"):
+                await validator.validate_token(token)
+
+    @pytest.mark.asyncio
+    async def test_missing_aud_raises_invalid_token_error(self, rsa_joserfc_key, jwks_data):
+        """Missing aud claim must still raise InvalidTokenError mentioning audience."""
+        claims = self._base_claims()
+        claims.pop("aud")
+        token = self._sign(claims, rsa_joserfc_key)
+
+        with patch("httpx.AsyncClient.get", return_value=self._mock_jwks_response(jwks_data)):
+            validator = JWKSTokenValidator(
+                jwks_uri="https://auth.example.com/.well-known/jwks.json",
+                issuer="https://auth.example.com",
+                audience="https://mcp.example.com/mcp",
+            )
+            with pytest.raises(InvalidTokenError, match="audience"):
+                await validator.validate_token(token)
+
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize("bad_sub", [12345, True, ["user123"], {"id": "user123"}, "   "])
+    async def test_non_string_or_blank_sub_raises_invalid_token_error(
+        self, rsa_joserfc_key, jwks_data, bad_sub
+    ):
+        """sub must be a non-empty, non-whitespace string per RFC 7519."""
+        claims = {**self._base_claims(), "sub": bad_sub}
+        token = self._sign(claims, rsa_joserfc_key)
+
+        with patch("httpx.AsyncClient.get", return_value=self._mock_jwks_response(jwks_data)):
+            validator = JWKSTokenValidator(
+                jwks_uri="https://auth.example.com/.well-known/jwks.json",
+                issuer="https://auth.example.com",
+                audience="https://mcp.example.com/mcp",
+            )
+            with pytest.raises(InvalidTokenError, match="sub"):
+                await validator.validate_token(token)
+
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize(
+        ("client_claims", "expected_client_id"),
+        [
+            ({"client_id": 12345}, None),
+            ({"client_id": True}, None),
+            ({"client_id": "   "}, None),
+            ({"client_id": 12345, "azp": "app-2"}, "app-2"),
+            ({"client_id": "   ", "azp": "app-2"}, "app-2"),
+            ({"azp": ["app-2"]}, None),
+        ],
+    )
+    async def test_non_string_or_blank_client_id_ignored(
+        self, rsa_joserfc_key, jwks_data, client_claims, expected_client_id
+    ):
+        """Non-string or blank client_id/azp values must not leak onto ResourceOwner.client_id."""
+        claims = {**self._base_claims(), **client_claims}
+        token = self._sign(claims, rsa_joserfc_key)
+
+        with patch("httpx.AsyncClient.get", return_value=self._mock_jwks_response(jwks_data)):
+            validator = JWKSTokenValidator(
+                jwks_uri="https://auth.example.com/.well-known/jwks.json",
+                issuer="https://auth.example.com",
+                audience="https://mcp.example.com/mcp",
+            )
+            owner = await validator.validate_token(token)
+            assert owner.client_id == expected_client_id
+
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize(
+        "claim_mutation",
+        [
+            lambda c: c.pop("exp"),
+            lambda c: c.__setitem__("exp", "9999999999"),
+            lambda c: c.__setitem__("aud", {"https://mcp.example.com/mcp": False}),
+            lambda c: c.__setitem__("aud", ["https://mcp.example.com/mcp", {"bad": 1}]),
+            lambda c: c.__setitem__("sub", 12345),
+        ],
+    )
+    async def test_http_endpoint_returns_401_invalid_token_for_missing_or_malformed_claims(
+        self, rsa_joserfc_key, jwks_data, claim_mutation
+    ):
+        """End-to-end through create_arcade_mcp + ResourceServerMiddleware:
+        missing exp or malformed claims return 401 with RFC 6750 error=\"invalid_token\"
+        instead of returning 200 or dropping error=\"invalid_token\"."""
+        from fastapi.testclient import TestClient
+
+        claims = self._base_claims()
+        claim_mutation(claims)
+        token = self._sign(claims, rsa_joserfc_key)
+
+        validator = JWKSTokenValidator(
+            jwks_uri="https://auth.example.com/.well-known/jwks.json",
+            issuer="https://auth.example.com",
+            audience="https://mcp.example.com/mcp",
+        )
+        app = create_arcade_mcp(ToolCatalog(), resource_server_validator=validator)
+
+        with (
+            patch("httpx.AsyncClient.get", return_value=self._mock_jwks_response(jwks_data)),
+            TestClient(app, base_url="http://127.0.0.1:8000") as client,
+        ):
+            resp = client.post(
+                "/mcp/",
+                headers={
+                    "Authorization": f"Bearer {token}",
+                    "Accept": "application/json, text/event-stream",
+                    "Content-Type": "application/json",
+                },
+                json={
+                    "jsonrpc": "2.0",
+                    "id": 1,
+                    "method": "initialize",
+                    "params": {
+                        "protocolVersion": "2025-06-18",
+                        "capabilities": {},
+                        "clientInfo": {"name": "test-client", "version": "1.0.0"},
+                    },
+                },
+            )
+
+        assert resp.status_code == 401
+        www_auth = resp.headers.get("www-authenticate", "")
+        assert 'error="invalid_token"' in www_auth, www_auth
+
+    @pytest.mark.asyncio
+    async def test_non_string_email_is_ignored(self, rsa_joserfc_key, jwks_data):
+        """A non-string email claim must not leak a non-str value onto ResourceOwner.email."""
+        claims = {**self._base_claims(), "email": ["user@example.com"]}
+        token = self._sign(claims, rsa_joserfc_key)
+
+        with patch("httpx.AsyncClient.get", return_value=self._mock_jwks_response(jwks_data)):
+            validator = JWKSTokenValidator(
+                jwks_uri="https://auth.example.com/.well-known/jwks.json",
+                issuer="https://auth.example.com",
+                audience="https://mcp.example.com/mcp",
+            )
+            owner = await validator.validate_token(token)
+            assert owner.email is None
+
+    @pytest.mark.asyncio
+    async def test_missing_exp_allows_multi_as_fallback_when_second_as_disables_verify_exp(
+        self, rsa_joserfc_key, jwks_data
+    ):
+        """Missing exp raises InvalidTokenError (not TokenExpiredError), so a second
+        configured authorization server with verify_exp=False can still accept its token."""
+        claims = self._base_claims()
+        claims["iss"] = "https://legacy-auth.example.com"
+        claims.pop("exp")
+        token = self._sign(claims, rsa_joserfc_key)
+
+        auth = ResourceServerAuth(
+            canonical_url="https://mcp.example.com/mcp",
+            authorization_servers=[
+                AuthorizationServerEntry(
+                    authorization_server_url="https://strict-auth.example.com",
+                    issuer="https://strict-auth.example.com",
+                    jwks_uri="https://strict-auth.example.com/.well-known/jwks.json",
+                ),
+                AuthorizationServerEntry(
+                    authorization_server_url="https://legacy-auth.example.com",
+                    issuer="https://legacy-auth.example.com",
+                    jwks_uri="https://legacy-auth.example.com/.well-known/jwks.json",
+                    validation_options=AccessTokenValidationOptions(verify_exp=False),
+                ),
+            ],
+        )
+
+        with patch("httpx.AsyncClient.get", return_value=self._mock_jwks_response(jwks_data)):
+            owner = await auth.validate_token(token)
+            assert owner.user_id == "user123"
+
