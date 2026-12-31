@@ -734,23 +734,46 @@ def _owned_loopback_ports(pid: int) -> tuple[list[int], list[int]]:
 
 
 def _owned_listeners(pid: int) -> Iterable[tuple[str, int]]:
+    return [
+        (conn.laddr.ip, conn.laddr.port)
+        for conn in _owned_connections(pid)
+        if conn.status == psutil.CONN_LISTEN and conn.laddr
+    ]
+
+
+def _owned_connections(pid: int) -> Iterator[Any]:
+    """The TCP sockets of ``pid`` and the processes it started."""
     try:
         root = psutil.Process(pid)
         processes = [root, *root.children(recursive=True)]
     except psutil.Error:
-        return []
-    listeners: list[tuple[str, int]] = []
+        return
     for process in processes:
-        try:
-            connections = process.net_connections(kind="tcp")
-        except psutil.Error:
-            continue
-        listeners.extend(
-            (conn.laddr.ip, conn.laddr.port)
-            for conn in connections
-            if conn.status == psutil.CONN_LISTEN and conn.laddr
-        )
-    return listeners
+        with contextlib.suppress(psutil.Error):
+            yield from process.net_connections(kind="tcp")
+
+
+def answers_on_loopback(pid: int, port: int, timeout: float = 5.0) -> bool:
+    """Whether ``pid`` or a process it started is what answers ``RUNNER_HOST:port``.
+
+    This connects and looks for the other end of the connection, because owning a listener
+    proves too little: next to a server on 0.0.0.0, some systems let another program listen
+    on 127.0.0.1 at the same port, and that one gets the loopback connections.
+    """
+    try:
+        client = socket.create_connection((RUNNER_HOST, port), timeout=timeout)
+    except OSError:
+        return False
+    with client:
+        ours, theirs = client.getsockname(), client.getpeername()
+        deadline = time.monotonic() + timeout
+        while True:
+            for conn in _owned_connections(pid):
+                if conn.raddr and tuple(conn.raddr) == ours and tuple(conn.laddr) == theirs:
+                    return True
+            if time.monotonic() >= deadline:
+                return False
+            time.sleep(0.05)
 
 
 def _is_loopback(host: str) -> bool:
