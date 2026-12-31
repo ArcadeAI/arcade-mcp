@@ -251,6 +251,14 @@ def try_resolve_active_context() -> ResolvedContext | None:
         return None
 
 
+def active_dashboard_path() -> str:
+    """Dashboard path for the active org and project, or "" when none is selected."""
+    context = Config.load_from_file().context
+    if not context:
+        return ""
+    return f"/orgs/{context.org_id}/projects/{context.project_id}"
+
+
 def guard_no_cloud(url: str) -> None:
     try:
         ctx: ResolvedContext | None = resolve_active_context()

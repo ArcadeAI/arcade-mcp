@@ -65,6 +65,7 @@ class FakeEngine:
         self.created: list[dict[str, Any]] = []
         self.updated: list[dict[str, Any]] = []
         self.project_secrets: list[set[str]] = []
+        self.redacted: set[str] = set()
         self.wheel_result = WheelCheckResult()
         monkeypatch.setattr(deploy, "resolve_active_context", lambda: SimpleNamespace(is_ci=True))
         monkeypatch.setattr(deploy, "resolve_engine_base_url", lambda *a: "http://engine.test")
@@ -79,7 +80,9 @@ class FakeEngine:
             "update_deployment",
             lambda url, name, body, debug: self.updated.append(body),
         )
-        monkeypatch.setattr(deploy, "watch_rollout", lambda *a: None)
+        monkeypatch.setattr(
+            deploy, "watch_rollout", lambda *a, secrets: self.redacted.update(secrets)
+        )
         monkeypatch.setattr(
             deploy,
             "upsert_secrets_to_engine",
@@ -233,6 +236,7 @@ class TestDeployConfig:
 
         assert engine.project_secrets == [{"MY_SECRET_KEY"}]
         assert engine.created[0]["secrets"] == {"SNOWFLAKE_TOKEN": SECRET_VALUE}
+        assert engine.redacted == {"project-secret", SECRET_VALUE}
 
     def test_a_redeploy_sends_the_full_declared_set(
         self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch

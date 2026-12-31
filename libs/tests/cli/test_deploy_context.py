@@ -4,11 +4,15 @@ from unittest.mock import AsyncMock, MagicMock, patch
 
 import pytest
 from arcade_cli.context import ARCADE_API_KEY_ENV, ARCADE_URL_ENV
-from arcade_cli.deploy import deploy_server_logic
+from arcade_cli.deploy import DeploymentStatus, deploy_server_logic
 from arcade_cli.main import cli
 from typer.testing import CliRunner
 
 runner = CliRunner()
+
+
+def _settled(status: str) -> DeploymentStatus:
+    return DeploymentStatus(status=status, error="", authorization_required=False)
 
 
 @pytest.fixture
@@ -78,7 +82,7 @@ class TestCiDeploy:
             patch("arcade_cli.deploy.httpx.Client", side_effect=fake_client),
             patch(
                 "arcade_cli.deploy._monitor_deployment_with_logs",
-                new=AsyncMock(return_value=("running", [])),
+                new=AsyncMock(return_value=(_settled("running"), [])),
             ),
         ):
             deploy_server_logic(
@@ -117,7 +121,7 @@ class TestDeployTerminalStatus:
             patch("arcade_cli.deploy.deploy_server_to_engine"),
             patch(
                 "arcade_cli.deploy._monitor_deployment_with_logs",
-                new=AsyncMock(return_value=(final_status, ["a log line"])),
+                new=AsyncMock(return_value=(_settled(final_status), ["a log line"])),
             ),
         ):
             deploy_server_logic(
