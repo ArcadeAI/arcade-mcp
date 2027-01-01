@@ -112,8 +112,25 @@ def does_function_return_value(func: Callable) -> bool:
             if node.value is not None:
                 self.returns_value = True
 
+        # Returns inside nested functions and classes belong to those scopes,
+        # not to the function being inspected.
+        def visit_FunctionDef(self, node: ast.FunctionDef) -> None:
+            return
+
+        def visit_AsyncFunctionDef(self, node: ast.AsyncFunctionDef) -> None:
+            return
+
+        def visit_ClassDef(self, node: ast.ClassDef) -> None:
+            return
+
     visitor = ReturnVisitor()
-    visitor.visit(tree)
+    root = tree.body[0] if tree.body else None
+    if isinstance(root, ast.FunctionDef | ast.AsyncFunctionDef):
+        # Visit the body only: visiting `root` itself would be skipped as a nested def.
+        for statement in root.body:
+            visitor.visit(statement)
+    else:
+        visitor.visit(tree)
     return visitor.returns_value
 
 
