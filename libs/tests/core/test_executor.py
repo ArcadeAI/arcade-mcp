@@ -768,3 +768,102 @@ async def test_output_serializer_tool_error_passes_through():
     assert output.error.kind == ErrorKind.TOOL_RUNTIME_RETRY
     assert "Record not ready" in output.error.message
     assert output.error.additional_prompt_content == "Try again in a moment"
+
+
+# ---- Unknown parameters name the declared ones ----
+
+
+class SearchFilter(TypedDict):
+    status: str
+
+
+@tool
+def paged_tool(
+    query: Annotated[str, "what to search for"],
+    end_cursor: Annotated[str | None, "cursor from the previous page"] = None,
+    limit: Annotated[int, "page size"] = 20,
+    search_filter: Annotated[SearchFilter | None, "narrows the results"] = None,
+) -> Annotated[str, "output"]:
+    """Tool with a pagination cursor"""
+    return query
+
+
+@tool
+def no_parameter_tool() -> Annotated[str, "output"]:
+    """Tool that takes no parameters"""
+    return "me"
+
+
+for unknown_parameter_tool in (paged_tool, no_parameter_tool):
+    catalog.add_tool(unknown_parameter_tool, "UnknownParameterToolkit")
+
+
+@pytest.mark.asyncio
+async def test_unknown_parameters_name_the_declared_parameters():
+    output = await _run_tool(
+        paged_tool, query="q", after_cursor="opaque-token-value", page_token="other-value"
+    )
+
+    assert output.error is not None
+    assert output.error.kind == ErrorKind.TOOL_RUNTIME_BAD_INPUT_VALUE
+    assert output.error.message.endswith(
+        "Invalid input: after_cursor: Extra inputs are not permitted; "
+        "page_token: Extra inputs are not permitted. "
+        "Parameters this tool declares: query, end_cursor, limit, search_filter. "
+        "Rename or remove each unknown parameter and keep your other arguments."
+    )
+    _assert_absent(output, "opaque-token-value", "other-value")
+    assert (output.error.developer_message or "").endswith(
+        "Pydantic validation failed: after_cursor[extra_forbidden]; page_token[extra_forbidden]"
+    )
+
+
+@pytest.mark.asyncio
+async def test_unknown_parameter_in_place_of_a_required_one_names_the_declared_parameters():
+    output = await _run_tool(paged_tool, q="opaque-search-value")
+
+    assert output.error is not None
+    assert output.error.message.endswith(
+        "Invalid input: query: Field required; q: Extra inputs are not permitted. "
+        "Parameters this tool declares: query, end_cursor, limit, search_filter. "
+        "Rename or remove each unknown parameter and keep your other arguments."
+    )
+    _assert_absent(output, "opaque-search-value")
+
+
+@pytest.mark.asyncio
+async def test_unknown_parameter_on_a_tool_without_parameters():
+    output = await _run_tool(no_parameter_tool, user_id="u-123")
+
+    assert output.error is not None
+    assert output.error.message.endswith(
+        "Invalid input: user_id: Extra inputs are not permitted. "
+        "This tool declares no parameters. "
+        "Remove each unknown parameter and keep your other arguments."
+    )
+
+
+@pytest.mark.asyncio
+async def test_unknown_key_inside_a_parameter_does_not_list_parameters():
+    output = await _run_tool(paged_tool, query="q", search_filter={"status": "open", "bogus": 1})
+
+    assert output.error is not None
+    assert "search_filter.bogus" in output.error.message
+    assert "declares" not in output.error.message
+
+
+@pytest.mark.asyncio
+async def test_missing_required_parameter_does_not_list_parameters():
+    output = await _run_tool(paged_tool)
+
+    assert output.error is not None
+    assert output.error.message.endswith("Invalid input: query: Field required")
+
+
+@pytest.mark.asyncio
+async def test_wrong_type_on_a_known_parameter_does_not_list_parameters():
+    output = await _run_tool(paged_tool, query="q", limit="many")
+
+    assert output.error is not None
+    assert "limit" in output.error.message
+    assert "declares" not in output.error.message

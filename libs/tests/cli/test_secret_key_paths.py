@@ -160,13 +160,17 @@ class TestDeploySecretUrl:
             patch("arcade_cli.deploy.httpx.get", return_value=response),
             pytest.raises(ValueError, match="letters, digits and underscores"),
         ):
-            get_required_secrets("http://127.0.0.1:1", "srv", "1.0.0")
+            get_required_secrets(
+                "http://127.0.0.1:1", "srv", "1.0.0", worker_secret="test-secret"
+            )
 
     def test_tool_requirement_with_valid_keys_passes(self):
         tools = [{"requirements": {"secrets": [{"key": "OK_KEY"}, {"key": "other_key"}]}}]
         response = MagicMock(json=MagicMock(return_value=tools))
         with patch("arcade_cli.deploy.httpx.get", return_value=response):
-            assert get_required_secrets("http://127.0.0.1:1", "srv", "1.0.0") == {
+            assert get_required_secrets(
+                "http://127.0.0.1:1", "srv", "1.0.0", worker_secret="test-secret"
+            ) == {
                 "OK_KEY",
                 "other_key",
             }
