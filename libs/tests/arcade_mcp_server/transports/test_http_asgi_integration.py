@@ -27,6 +27,7 @@ import httpx
 import pytest
 from arcade_mcp_server.server import MCPServer
 from arcade_mcp_server.transports.http_session_manager import HTTPSessionManager
+from arcade_mcp_server.types import Resource
 from starlette.applications import Starlette
 from starlette.routing import Mount
 from starlette.types import Receive, Scope, Send
@@ -623,3 +624,73 @@ class TestSSEInsufficientScopeShortCircuit:
         # In SSE mode a successful response is delivered as an event stream.
         assert list_resp.status_code == 200
         assert "text/event-stream" in list_resp.headers.get("Content-Type", "")
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("protocol_version", "expected_code"),
+    [("2025-06-18", -32002), ("2025-11-25", -32002), ("2026-07-28", -32602)],
+)
+async def test_missing_resource_error_matches_protocol_version(
+    mcp_server: MCPServer, protocol_version: str, expected_code: int
+) -> None:
+    """Missing resources remain distinguishable from empty existing resources."""
+    await mcp_server.resources.add_resource(
+        Resource(uri="test://empty", name="Empty"), handler=lambda _: ""
+    )
+    async with _http_client(mcp_server) as client:
+        headers = {
+            "Accept": "application/json, text/event-stream",
+            "MCP-Protocol-Version": protocol_version,
+        }
+        meta = {}
+        if protocol_version == "2026-07-28":
+            meta = {
+                "_meta": {
+                    "io.modelcontextprotocol/protocolVersion": protocol_version,
+                    "io.modelcontextprotocol/clientCapabilities": {},
+                    "io.modelcontextprotocol/clientInfo": {"name": "resource-test", "version": "1"},
+                }
+            }
+        else:
+            _, session_id = await _initialize(client, protocol_version)
+            headers["Mcp-Session-Id"] = session_id
+            initialized = await client.post(
+                "/mcp/",
+                headers=headers,
+                json={"jsonrpc": "2.0", "method": "notifications/initialized"},
+            )
+            assert initialized.status_code == 202
+
+        response = await client.post(
+            "/mcp/",
+            headers=headers,
+            json={
+                "jsonrpc": "2.0",
+                "id": 2,
+                "method": "resources/read",
+                "params": {"uri": "test://missing", **meta},
+            },
+        )
+        body = response.json()
+        assert body["id"] == 2
+        assert body["error"]["code"] == expected_code
+        assert "Resource not found: test://missing" in body["error"]["message"]
+        assert body["error"]["data"] == {"uri": "test://missing"}
+        assert "resources/templates/list" in body["error"]["message"]
+        assert "result" not in body
+
+        empty = await client.post(
+            "/mcp/",
+            headers=headers,
+            json={
+                "jsonrpc": "2.0",
+                "id": 3,
+                "method": "resources/read",
+                "params": {"uri": "test://empty", **meta},
+            },
+        )
+        contents = empty.json()["result"]["contents"]
+        assert len(contents) == 1
+        assert contents[0]["uri"] == "test://empty"
+        assert contents[0]["text"] == ""
