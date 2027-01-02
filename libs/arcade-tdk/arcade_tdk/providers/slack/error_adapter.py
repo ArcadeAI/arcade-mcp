@@ -90,8 +90,10 @@ class SlackErrorAdapter:
                     if retry_after.isdigit():
                         return int(retry_after) * 1000
                     # Otherwise try to parse as date
-                    dt = datetime.strptime(retry_after, "%a, %d %b %Y %H:%M:%S %Z")
-                    return int((dt - datetime.now(timezone.utc)).total_seconds() * 1000)
+                    dt = datetime.strptime(retry_after, "%a, %d %b %Y %H:%M:%S %Z").replace(
+                        tzinfo=timezone.utc
+                    )
+                    return max(int((dt - datetime.now(timezone.utc)).total_seconds() * 1000), 0)
                 except Exception:
                     logger.warning(
                         f"Failed to parse retry-after header: {retry_after}. Defaulting to 1000ms."

@@ -94,8 +94,8 @@ class BaseHTTPErrorMapper:
             return int(val) * 1_000
         # Rate limit header is an absolute date
         try:
-            dt = datetime.strptime(val, "%a, %d %b %Y %H:%M:%S %Z")
-            return int((dt - datetime.now(timezone.utc)).total_seconds() * 1_000)
+            dt = datetime.strptime(val, "%a, %d %b %Y %H:%M:%S %Z").replace(tzinfo=timezone.utc)
+            return max(int((dt - datetime.now(timezone.utc)).total_seconds() * 1_000), 0)
         except Exception:
             logger.warning(f"Failed to parse rate limit header: {val}. Defaulting to 1000ms.")
             return 1_000

@@ -14,6 +14,12 @@ from arcade_core.errors import (
 from arcade_tdk.providers.http.error_adapter import BaseHTTPErrorMapper, HTTPErrorAdapter
 
 
+class _FrozenDatetime(datetime):
+    @classmethod
+    def now(cls, tz=None):
+        return datetime(2029, 1, 1, 11, 58, 0, tzinfo=tz)
+
+
 class TestBaseHTTPErrorMapper:
     """Test the base HTTP error mapper functionality."""
 
@@ -55,6 +61,18 @@ class TestBaseHTTPErrorMapper:
 
             result = self.mapper._parse_retry_ms(headers)
             assert result == 60_000  # 1 minute diff
+
+    def test_parse_retry_ms_with_http_date(self):
+        """An HTTP-date retry-after is read as the time left until that date."""
+        headers = {"retry-after": "Mon, 01 Jan 2029 12:00:00 GMT"}
+        with patch("arcade_tdk.providers.http.error_adapter.datetime", _FrozenDatetime):
+            assert self.mapper._parse_retry_ms(headers) == 120_000
+
+    def test_parse_retry_ms_with_past_http_date(self):
+        """An HTTP-date retry-after that has already passed means no wait."""
+        headers = {"retry-after": "Mon, 01 Jan 2029 11:00:00 GMT"}
+        with patch("arcade_tdk.providers.http.error_adapter.datetime", _FrozenDatetime):
+            assert self.mapper._parse_retry_ms(headers) == 0
 
     def test_parse_retry_ms_no_headers(self):
         """Test parsing retry when no rate limit headers are present."""
